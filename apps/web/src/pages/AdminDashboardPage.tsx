@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Activity, Bot, CheckCircle2, ShieldAlert, TrendingUp, Users } from 'lucide-react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Activity, Bot, CheckCircle2, Flame, ShieldAlert, TrendingUp, Users } from 'lucide-react';
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { ErrorState } from '@/components/findly/ErrorState';
 import { LoadingSkeleton } from '@/components/findly/LoadingSkeleton';
 import { StatCard } from '@/components/findly/StatCard';
@@ -69,6 +69,21 @@ export function AdminDashboardPage() {
       api.get<{
         users: Array<{ id: string; full_name: string; email: string; role: string; is_suspended: boolean }>;
       }>('/admin/users'),
+  });
+
+  const { data: hotspotData } = useQuery({
+    queryKey: ['campus-hotspots'],
+    queryFn: () =>
+      api.get<{
+        hotspots: Array<{
+          building: string;
+          lostCount: number;
+          foundCount: number;
+          totalCount: number;
+          topCategory: string;
+        }>;
+        hourlyTrend: Array<{ hour: string; reports: number }>;
+      }>('/analytics/hotspots'),
   });
 
   const reviewMutation = useMutation({
@@ -168,6 +183,57 @@ export function AdminDashboardPage() {
                 <Tooltip contentStyle={{ backgroundColor: '#111A2E', borderColor: '#334155', fontSize: 12 }} />
                 <Bar dataKey="count" fill="#38BDF8" radius={[6, 6, 0, 0]} />
               </BarChart>
+            </ResponsiveContainer>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Campus Lost-Item Hotspot Analytics */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Flame className="h-4 w-4 text-amber-400" />
+              Lost-Item Hotspot Buildings
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="border-b border-border text-muted-foreground">
+                <tr>
+                  <th className="py-2 pr-4">Building</th>
+                  <th className="py-2 pr-4">Lost</th>
+                  <th className="py-2 pr-4">Found</th>
+                  <th className="py-2">Top Category</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {(hotspotData?.hotspots ?? []).slice(0, 6).map((h) => (
+                  <tr key={h.building}>
+                    <td className="py-2 pr-4 font-medium">{h.building}</td>
+                    <td className="py-2 pr-4 text-amber-400 font-semibold">{h.lostCount}</td>
+                    <td className="py-2 pr-4 text-secondary">{h.foundCount}</td>
+                    <td className="py-2">{h.topCategory}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Hourly Incident Trend</CardTitle>
+          </CardHeader>
+          <CardContent className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={hotspotData?.hourlyTrend ?? []}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                <XAxis dataKey="hour" stroke="#94a3b8" fontSize={10} interval={3} />
+                <YAxis stroke="#94a3b8" fontSize={11} />
+                <Tooltip contentStyle={{ backgroundColor: '#111A2E', borderColor: '#334155', fontSize: 12 }} />
+                <Area type="monotone" dataKey="reports" stroke="#8B5CF6" fill="#8B5CF6" fillOpacity={0.25} />
+              </AreaChart>
             </ResponsiveContainer>
           </CardContent>
         </Card>

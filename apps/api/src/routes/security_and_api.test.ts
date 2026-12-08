@@ -2,9 +2,21 @@ import request from 'supertest';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { decryptSensitiveText, encryptSensitiveText } from '../utils/crypto.js';
+import { validateImageMagicBytes } from '../utils/fileValidation.js';
 
 describe('Security, Crypto & API Contract Tests', () => {
   const app = createApp();
+
+  it('validates image magic bytes and rejects spoofed non-image uploads', () => {
+    const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const spoofedHtml = Buffer.from('<script>alert(1)</script>');
+
+    expect(validateImageMagicBytes(validPng, 'image/png')).toBe(true);
+    expect(validateImageMagicBytes(validJpeg, 'image/jpeg')).toBe(true);
+    expect(validateImageMagicBytes(spoofedHtml, 'image/png')).toBe(false);
+    expect(validateImageMagicBytes(validPng, 'image/jpeg')).toBe(false);
+  });
 
   it('encrypts and decrypts private ownership clues safely', () => {
     const clue = 'Small red rocket sticker inside the front pocket';

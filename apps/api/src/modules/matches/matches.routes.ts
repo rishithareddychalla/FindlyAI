@@ -111,6 +111,23 @@ matchesRouter.get('/:id', requireAuth, async (req, res, next) => {
 matchesRouter.get('/:id/evidence', requireAuth, async (req, res, next) => {
   try {
     const supabase = getSupabaseAdmin();
+    const { data: match } = await supabase
+      .from('matches')
+      .select(
+        'id, lost_item:items!matches_lost_item_id_fkey(reporter_id), found_item:items!matches_found_item_id_fkey(reporter_id)'
+      )
+      .eq('id', req.params.id)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+
+    if (!match) throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
+    const isStaff = req.user!.role === 'admin' || req.user!.role === 'moderator';
+    const lost = match.lost_item as unknown as { reporter_id?: string } | null;
+    const found = match.found_item as unknown as { reporter_id?: string } | null;
+    if (!isStaff && lost?.reporter_id !== req.user!.id && found?.reporter_id !== req.user!.id) {
+      throw new AppError('You do not have access to this match evidence.', 403, 'FORBIDDEN');
+    }
+
     const { data, error } = await supabase
       .from('match_evidence')
       .select('*')
@@ -130,12 +147,20 @@ matchesRouter.post('/:id/investigate', requireAuth, async (req, res, next) => {
     const supabase = getSupabaseAdmin();
     const { data: match } = await supabase
       .from('matches')
-      .select('id, lost_item_id, found_item_id, institution_id')
+      .select(
+        'id, lost_item_id, found_item_id, institution_id, lost_item:items!matches_lost_item_id_fkey(reporter_id), found_item:items!matches_found_item_id_fkey(reporter_id)'
+      )
       .eq('id', req.params.id)
       .eq('institution_id', req.user!.institutionId)
       .maybeSingle();
 
     if (!match) throw new AppError('Match not found.', 404, 'MATCH_NOT_FOUND');
+    const isStaff = req.user!.role === 'admin' || req.user!.role === 'moderator';
+    const lost = match.lost_item as unknown as { reporter_id?: string } | null;
+    const found = match.found_item as unknown as { reporter_id?: string } | null;
+    if (!isStaff && lost?.reporter_id !== req.user!.id && found?.reporter_id !== req.user!.id) {
+      throw new AppError('Forbidden.', 403, 'FORBIDDEN');
+    }
 
     await supabase.from('matches').update({ status: 'investigating' }).eq('id', match.id);
     const result = await triggerAiPipelineForItem(match.lost_item_id, req.user!.institutionId);

@@ -25,6 +25,16 @@ class Settings(BaseSettings):
     ai_request_timeout_seconds: int = 30
     demo_mode: bool = False
 
+    # Configurable matching weights & thresholds (Task 3)
+    match_weight_visual: float = 0.40
+    match_weight_description: float = 0.25
+    match_weight_location: float = 0.20
+    match_weight_time: float = 0.15
+    match_threshold_high: float = 0.72
+    match_threshold_medium: float = 0.50
+    match_threshold_reject: float = 0.30
+    checkpoint_sqlite_path: str = str(Path(__file__).resolve().parents[2] / ".cache" / "checkpoints.db")
+
     def is_gemini_configured(self) -> bool:
         return bool(self.gemini_api_key and "your-" not in self.gemini_api_key)
 

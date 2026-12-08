@@ -1,0 +1,61 @@
+name: Findly AI CI
+
+on:
+  push:
+    branches: [main, staging, develop]
+  pull_request:
+    branches: [main, staging]
+
+jobs:
+  web-ci:
+    name: Frontend (Lint, Typecheck, Test, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint:web
+      - run: npm run test:web
+      - run: npm run build:web
+
+  api-ci:
+    name: Node API (Typecheck, Test, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run validate:migrations
+      - run: npm --workspace=@findly/api run typecheck
+      - run: npm run test:api
+      - run: npm run build:api
+
+  ai-engine-ci:
+    name: Python AI Engine (Lint, Pytest, Eval)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff fastapi uvicorn pydantic pydantic-settings langgraph langchain-core google-genai numpy scikit-learn pillow httpx "psycopg[binary]" python-dotenv pytest pytest-asyncio
+      - name: Python syntax & lint check
+        run: |
+          python -m compileall services/ai-engine/app
+          ruff check services/ai-engine/app services/ai-engine/tests --select E9,F63,F7,F82
+      - name: Run Python test suite
+        env:
+          PYTHONPATH: services/ai-engine
+        run: pytest services/ai-engine/tests -v
+      - name: Run matching evaluation benchmark
+        run: python scripts/eval-matching.py

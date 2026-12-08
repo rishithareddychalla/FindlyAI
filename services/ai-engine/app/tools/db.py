@@ -34,6 +34,29 @@ def format_pgvector(vec: list[float]) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
 
 
+def _parse_pgvector(val: Optional[str]) -> Optional[list[float]]:
+    if not val:
+        return None
+    stripped = val.strip().strip("[]")
+    if not stripped:
+        return None
+    return [float(x) for x in stripped.split(",")]
+
+
+def check_existing_completed_run(idempotency_key: str) -> Optional[dict[str, Any]]:
+    """Prevents duplicate execution if the exact idempotency_key already completed."""
+    with get_db_conn() as conn:
+        if conn is None:
+            return None
+        row = conn.execute(
+            "SELECT id, status, is_simulated, state_snapshot FROM agent_runs WHERE idempotency_key = %s",
+            (idempotency_key,),
+        ).fetchone()
+        if row and row["status"] == "completed":
+            return dict(row)
+        return None
+
+
 def upsert_agent_run(
     institution_id: str,
     trigger_item_id: str,
@@ -125,57 +148,62 @@ def log_agent_event(
         )
 
 
-def persist_vision_and_embeddings(
+def persist_multi_image_vision_and_embeddings(
     item_id: str,
     institution_id: str,
-    vision_output: dict[str, Any],
-    image_id: Optional[str],
+    per_image_results: list[dict[str, Any]],
+    consolidated_vision: dict[str, Any],
     text_embedding: Optional[list[float]],
     text_model: str,
 ) -> None:
+    """Stores item attributes and per-image OpenCLIP embeddings (multi-angle) + text embedding."""
     with get_db_conn() as conn:
         if conn is None:
             return
 
-        conn.execute(
-            """
-            INSERT INTO item_attributes (
-                item_id, image_id, institution_id, category, object_name, colors,
-                brand, model, visible_features, shape, material, confidence,
-                provider, analysis_status, is_simulated, raw_payload
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-            """,
-            (
-                item_id,
-                image_id,
-                institution_id,
-                vision_output.get("category"),
-                vision_output.get("object_name"),
-                vision_output.get("colors") or [],
-                vision_output.get("brand"),
-                vision_output.get("model"),
-                vision_output.get("visible_features") or [],
-                vision_output.get("shape"),
-                vision_output.get("material"),
-                vision_output.get("confidence"),
-                vision_output.get("provider", "gemini"),
-                vision_output.get("analysis_status", "completed"),
-                vision_output.get("analysis_status") == "demo_fallback",
-                json.dumps({k: v for k, v in vision_output.items() if k != "image_embedding"}),
-            ),
-        )
-
-        img_emb = vision_output.get("image_embedding")
-        if img_emb and image_id and vision_output.get("embedding_generated"):
+        # Store consolidated or per-image attributes
+        for entry in per_image_results or [{"image_id": None, "vision": consolidated_vision}]:
+            v = entry["vision"]
+            img_id = entry.get("image_id")
             conn.execute(
                 """
-                INSERT INTO image_embeddings (item_id, image_id, institution_id, embedding, model_name, is_normalized)
-                VALUES (%s, %s, %s, %s::vector, %s, TRUE)
-                ON CONFLICT (image_id, model_name) DO UPDATE SET embedding = EXCLUDED.embedding
+                INSERT INTO item_attributes (
+                    item_id, image_id, institution_id, category, object_name, colors,
+                    brand, model, visible_features, shape, material, confidence,
+                    provider, analysis_status, is_simulated, raw_payload
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 """,
-                (item_id, image_id, institution_id, format_pgvector(img_emb), "ViT-B-32"),
+                (
+                    item_id,
+                    img_id,
+                    institution_id,
+                    v.get("category"),
+                    v.get("object_name"),
+                    v.get("colors") or [],
+                    v.get("brand"),
+                    v.get("model"),
+                    v.get("visible_features") or [],
+                    v.get("shape"),
+                    v.get("material"),
+                    v.get("confidence"),
+                    v.get("provider", "gemini"),
+                    v.get("analysis_status", "completed"),
+                    v.get("analysis_status") == "demo_fallback",
+                    json.dumps({k: val for k, val in v.items() if k != "image_embedding"}),
+                ),
             )
+
+            img_emb = v.get("image_embedding")
+            if img_emb and img_id and v.get("embedding_generated"):
+                conn.execute(
+                    """
+                    INSERT INTO image_embeddings (item_id, image_id, institution_id, embedding, model_name, is_normalized)
+                    VALUES (%s, %s, %s, %s::vector, %s, TRUE)
+                    ON CONFLICT (image_id, model_name) DO UPDATE SET embedding = EXCLUDED.embedding
+                    """,
+                    (item_id, img_id, institution_id, format_pgvector(img_emb), "ViT-B-32"),
+                )
 
         if text_embedding:
             conn.execute(
@@ -189,44 +217,88 @@ def persist_vision_and_embeddings(
 
         conn.execute(
             "UPDATE items SET ai_analysis_status = %s, updated_at = NOW() WHERE id = %s",
-            (vision_output.get("analysis_status", "completed"), item_id),
+            (consolidated_vision.get("analysis_status", "completed"), item_id),
         )
 
 
-def retrieve_opposite_candidates(
+def retrieve_opposite_candidates_hybrid(
     institution_id: str,
     target_type: str,
+    query_image_embeddings: Optional[list[list[float]]] = None,
+    query_text_embedding: Optional[list[float]] = None,
     limit: int = 30,
 ) -> list[dict[str, Any]]:
+    """
+    Hybrid pgvector retrieval: uses HNSW cosine similarity on image_embeddings and text_embeddings
+    when vectors exist, merges with recent candidates, and returns ALL per-image embeddings for cross-angle matching.
+    """
     with get_db_conn() as conn:
         if conn is None:
             return []
+
+        primary_img_vec = format_pgvector(query_image_embeddings[0]) if query_image_embeddings else None
+        txt_vec = format_pgvector(query_text_embedding) if query_text_embedding else None
+
         rows = conn.execute(
             """
+            WITH hybrid_ids AS (
+              SELECT item_id, hybrid_score
+              FROM match_hybrid_candidates(
+                %s::uuid,
+                %s::item_type,
+                %s::vector,
+                %s::vector,
+                %s
+              )
+            ),
+            recent_ids AS (
+              SELECT id AS item_id, 0.0::double precision AS hybrid_score
+              FROM items
+              WHERE institution_id = %s
+                AND type = %s::item_type
+                AND is_draft = FALSE
+                AND is_removed = FALSE
+                AND status NOT IN ('recovered', 'closed', 'archived')
+              ORDER BY created_at DESC
+              LIMIT %s
+            ),
+            combined AS (
+              SELECT item_id, MAX(hybrid_score) AS score
+              FROM (SELECT * FROM hybrid_ids UNION ALL SELECT * FROM recent_ids) u
+              GROUP BY item_id
+              ORDER BY score DESC
+              LIMIT %s
+            )
             SELECT i.id, i.institution_id, i.campus_id, i.reporter_id, i.type, i.title, i.category,
                    i.description, i.color, i.brand, i.model, i.building, i.latitude, i.longitude,
                    i.event_timestamp,
-                   (SELECT ie.embedding::text FROM image_embeddings ie WHERE ie.item_id = i.id LIMIT 1) AS img_vec,
+                   ARRAY(SELECT ie.embedding::text FROM image_embeddings ie WHERE ie.item_id = i.id) AS img_vecs,
                    (SELECT te.embedding::text FROM text_embeddings te WHERE te.item_id = i.id LIMIT 1) AS txt_vec
-            FROM items i
-            WHERE i.institution_id = %s
-              AND i.type = %s::item_type
-              AND i.is_draft = FALSE
-              AND i.is_removed = FALSE
-              AND i.status NOT IN ('recovered', 'closed', 'archived')
-            ORDER BY i.created_at DESC
-            LIMIT %s
+            FROM combined c
+            JOIN items i ON i.id = c.item_id
+            ORDER BY c.score DESC, i.created_at DESC
             """,
-            (institution_id, target_type, limit),
+            (
+                institution_id,
+                target_type,
+                primary_img_vec,
+                txt_vec,
+                limit,
+                institution_id,
+                target_type,
+                limit,
+                limit,
+            ),
         ).fetchall()
 
         results = []
         for r in rows:
             d = dict(r)
-            if d.get("img_vec"):
-                d["image_embedding"] = [float(x) for x in d["img_vec"].strip("[]").split(",")]
-            if d.get("txt_vec"):
-                d["text_embedding"] = [float(x) for x in d["txt_vec"].strip("[]").split(",")]
+            raw_vecs = d.pop("img_vecs", None) or []
+            parsed_imgs = [v for v in (_parse_pgvector(rv) for rv in raw_vecs) if v is not None]
+            d["image_embeddings"] = parsed_imgs
+            d["image_embedding"] = parsed_imgs[0] if parsed_imgs else None
+            d["text_embedding"] = _parse_pgvector(d.pop("txt_vec", None))
             results.append(d)
         return results
 

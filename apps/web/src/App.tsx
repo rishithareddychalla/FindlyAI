@@ -5,6 +5,7 @@ import { AppLayout } from '@/layouts/AppLayout';
 import { AdminDashboardPage } from '@/pages/AdminDashboardPage';
 import { AuthPage } from '@/pages/AuthPage';
 import { CampusMapPage } from '@/pages/CampusMapPage';
+import { ConversationalReportPage } from '@/pages/ConversationalReportPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { DiscoverPage } from '@/pages/DiscoverPage';
 import { ItemDetailPage } from '@/pages/ItemDetailPage';
@@ -29,6 +30,7 @@ export default function App() {
             <Route path="/discover" element={<DiscoverPage />} />
             <Route path="/report/lost" element={<ReportLostPage />} />
             <Route path="/report/found" element={<ReportFoundPage />} />
+            <Route path="/report/chat" element={<ConversationalReportPage />} />
             <Route path="/items/:id" element={<ItemDetailPage />} />
             <Route path="/matches" element={<MatchesListPage />} />
             <Route path="/matches/:id" element={<MatchInvestigationPage />} />

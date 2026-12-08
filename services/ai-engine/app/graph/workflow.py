@@ -4,18 +4,20 @@ import logging
 import time
 from typing import Any, Literal, Optional, TypedDict
 
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from app.config.settings import get_settings
 from app.embeddings.text_embedder import get_text_embedder
+from app.graph.checkpointer import FindlyDurableCheckpointer
 from app.matching.scorer import score_candidate_pair
 from app.tools.db import (
+    check_existing_completed_run,
     create_match_notification,
     log_agent_event,
     persist_match_and_evidence,
-    persist_vision_and_embeddings,
-    retrieve_opposite_candidates,
+    persist_multi_image_vision_and_embeddings,
+    retrieve_opposite_candidates_hybrid,
     upsert_agent_run,
 )
 from app.vision.analyzer import analyze_item_image
@@ -42,18 +44,21 @@ class PipelineState(TypedDict, total=False):
     event_timestamp: Optional[str]
     image_urls: list[dict[str, str]]
     idempotency_key: str
+    require_human_review: bool
 
     # Runtime workflow tracking
     run_id: Optional[str]
+    already_completed: bool
     retry_count: int
     max_retries: int
     is_simulated: bool
     error_message: Optional[str]
     route_decision: str
+    human_review_decision: Optional[dict[str, Any]]
 
     # Specialist agent outputs
     vision_output: dict[str, Any]
-    image_embedding: Optional[list[float]]
+    image_embeddings: list[list[float]]
     text_embedding: Optional[list[float]]
     ranked_matches: list[dict[str, Any]]
     persisted_matches: list[dict[str, Any]]
@@ -63,6 +68,22 @@ class PipelineState(TypedDict, total=False):
 
 async def supervisor_receive_node(state: PipelineState) -> dict[str, Any]:
     t0 = time.perf_counter()
+    existing = check_existing_completed_run(state["idempotency_key"])
+    if existing:
+        trace = list(state.get("agent_trace") or [])
+        trace.append({
+            "agent": "Supervisor Agent",
+            "task": "idempotency_guard",
+            "status": "skipped_duplicate",
+            "run_id": existing["id"],
+        })
+        return {
+            "run_id": existing["id"],
+            "already_completed": True,
+            "is_simulated": bool(existing.get("is_simulated", False)),
+            "agent_trace": trace,
+        }
+
     run_id = upsert_agent_run(
         institution_id=state["institution_id"],
         trigger_item_id=state["item_id"],
@@ -85,30 +106,49 @@ async def supervisor_receive_node(state: PipelineState) -> dict[str, Any]:
     )
     trace = list(state.get("agent_trace") or [])
     trace.append({"agent": "Supervisor Agent", "task": "receive_report_and_route", "status": "completed"})
-    return {"run_id": run_id, "agent_trace": trace, "error_message": None}
+    return {"run_id": run_id, "already_completed": False, "agent_trace": trace, "error_message": None}
 
 
 async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
     t0 = time.perf_counter()
     settings = get_settings()
     images = state.get("image_urls") or []
-    primary_img = images[0] if images else None
+    meta = {
+        "category": state.get("category"),
+        "title": state.get("title"),
+        "color": state.get("color"),
+        "brand": state.get("brand"),
+        "model": state.get("model"),
+        "distinguishing_features": state.get("distinguishing_features"),
+    }
 
     try:
-        vision_res = await analyze_item_image(
-            image_url=primary_img["url"] if primary_img else None,
-            fallback_metadata={
-                "category": state.get("category"),
-                "title": state.get("title"),
-                "color": state.get("color"),
-                "brand": state.get("brand"),
-                "model": state.get("model"),
-                "distinguishing_features": state.get("distinguishing_features"),
-            },
-        )
-        vision_dict = vision_res.model_dump()
+        per_image_results: list[dict[str, Any]] = []
+        collected_embeddings: list[list[float]] = []
+        merged_colors: list[str] = []
+        merged_features: list[str] = []
 
-        # Generate semantic text embedding from item text + extracted vision attributes
+        if images:
+            for img_entry in images:
+                v_out = await analyze_item_image(image_url=img_entry["url"], fallback_metadata=meta)
+                v_dict = v_out.model_dump()
+                per_image_results.append({"image_id": img_entry["image_id"], "vision": v_dict})
+                if v_out.embedding_generated and v_out.image_embedding:
+                    collected_embeddings.append(v_out.image_embedding)
+                for c in v_out.colors:
+                    if c not in merged_colors:
+                        merged_colors.append(c)
+                for f in v_out.visible_features:
+                    if f not in merged_features:
+                        merged_features.append(f)
+            primary_vision = dict(per_image_results[0]["vision"])
+            primary_vision["colors"] = merged_colors or primary_vision.get("colors", [])
+            primary_vision["visible_features"] = merged_features or primary_vision.get("visible_features", [])
+        else:
+            v_out = await analyze_item_image(image_url=None, fallback_metadata=meta)
+            primary_vision = v_out.model_dump()
+
+        # Generate semantic text embedding from item text + extracted multi-image attributes
         embedder = get_text_embedder()
         text_parts = [
             state.get("title") or "",
@@ -118,49 +158,52 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
             state.get("brand") or "",
             state.get("model") or "",
             state.get("distinguishing_features") or "",
-            vision_res.object_name or "",
-            " ".join(vision_res.visible_features or []),
+            primary_vision.get("object_name") or "",
+            " ".join(primary_vision.get("colors") or []),
+            " ".join(primary_vision.get("visible_features") or []),
         ]
         combined_text = " ".join(p.strip() for p in text_parts if p and p.strip())
         text_vec, text_status, _ = embedder.embed_text(combined_text)
 
-        persist_vision_and_embeddings(
+        persist_multi_image_vision_and_embeddings(
             item_id=state["item_id"],
             institution_id=state["institution_id"],
-            vision_output=vision_dict,
-            image_id=primary_img["image_id"] if primary_img else None,
+            per_image_results=per_image_results,
+            consolidated_vision=primary_vision,
             text_embedding=text_vec,
             text_model=settings.sentence_transformer_model,
         )
 
-        is_sim = state.get("is_simulated", False) or (vision_res.analysis_status == "demo_fallback")
+        is_sim = state.get("is_simulated", False) or (primary_vision.get("analysis_status") == "demo_fallback")
         dur = int((time.perf_counter() - t0) * 1000)
         log_agent_event(
             state.get("run_id"),
             state["institution_id"],
             "Vision Intelligence Agent",
-            "analyze_image_and_generate_embeddings",
+            "multi_image_vision_and_embeddings",
             "completed",
             duration_ms=dur,
             output_summary={
-                "vision_status": vision_res.analysis_status,
-                "provider": vision_res.provider,
-                "image_embedding_generated": vision_res.embedding_generated,
+                "images_processed": len(images),
+                "image_embeddings_generated": len(collected_embeddings),
+                "vision_status": primary_vision.get("analysis_status"),
+                "provider": primary_vision.get("provider"),
                 "text_embedding_status": text_status,
-                "detected_object": vision_res.object_name,
+                "detected_object": primary_vision.get("object_name"),
             },
         )
         trace = list(state.get("agent_trace") or [])
         trace.append({
             "agent": "Vision Intelligence Agent",
-            "task": "analyze_image_and_generate_embeddings",
+            "task": "multi_image_vision_and_embeddings",
             "status": "completed",
-            "vision_status": vision_res.analysis_status,
-            "image_embedding_generated": vision_res.embedding_generated,
+            "images_processed": len(images),
+            "image_embeddings_generated": len(collected_embeddings),
+            "vision_status": primary_vision.get("analysis_status"),
         })
         return {
-            "vision_output": {k: v for k, v in vision_dict.items() if k != "image_embedding"},
-            "image_embedding": vision_res.image_embedding,
+            "vision_output": {k: v for k, v in primary_vision.items() if k != "image_embedding"},
+            "image_embeddings": collected_embeddings,
             "text_embedding": text_vec,
             "is_simulated": is_sim,
             "agent_trace": trace,
@@ -171,7 +214,7 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
             state.get("run_id"),
             state["institution_id"],
             "Vision Intelligence Agent",
-            "analyze_image_and_generate_embeddings",
+            "multi_image_vision_and_embeddings",
             "failed",
             duration_ms=dur,
             error_message=str(exc),
@@ -182,7 +225,13 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
 async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
     t0 = time.perf_counter()
     target_type = "found" if state["type"] == "lost" else "lost"
-    candidates = retrieve_opposite_candidates(state["institution_id"], target_type, limit=40)
+    candidates = retrieve_opposite_candidates_hybrid(
+        institution_id=state["institution_id"],
+        target_type=target_type,
+        query_image_embeddings=state.get("image_embeddings"),
+        query_text_embedding=state.get("text_embedding"),
+        limit=40,
+    )
 
     source_item = {
         "id": state["item_id"],
@@ -198,7 +247,7 @@ async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
         "latitude": state.get("latitude"),
         "longitude": state.get("longitude"),
         "event_timestamp": state.get("event_timestamp"),
-        "image_embedding": state.get("image_embedding"),
+        "image_embeddings": state.get("image_embeddings") or [],
         "text_embedding": state.get("text_embedding"),
     }
 
@@ -238,7 +287,7 @@ async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
         state.get("run_id"),
         state["institution_id"],
         "Semantic Matching Agent",
-        "retrieve_and_rank_candidates",
+        "hybrid_pgvector_cross_angle_matching",
         "completed",
         duration_ms=dur,
         output_summary={
@@ -251,7 +300,7 @@ async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
     trace = list(state.get("agent_trace") or [])
     trace.append({
         "agent": "Semantic Matching Agent",
-        "task": "retrieve_and_rank_candidates",
+        "task": "hybrid_pgvector_cross_angle_matching",
         "status": "completed",
         "candidates_evaluated": len(candidates),
         "persisted_matches": len(persisted),
@@ -263,7 +312,12 @@ async def supervisor_evaluate_node(state: PipelineState) -> dict[str, Any]:
     t0 = time.perf_counter()
     persisted = state.get("persisted_matches") or []
     promising = [m for m in persisted if m.get("recommendation") in ("investigate", "request_info")]
-    decision = "promising" if promising else "low_confidence"
+    if state.get("require_human_review"):
+        decision = "human_review"
+    elif promising:
+        decision = "promising"
+    else:
+        decision = "low_confidence"
 
     dur = int((time.perf_counter() - t0) * 1000)
     log_agent_event(
@@ -278,6 +332,37 @@ async def supervisor_evaluate_node(state: PipelineState) -> dict[str, Any]:
     trace = list(state.get("agent_trace") or [])
     trace.append({"agent": "Supervisor Agent", "task": "evaluate_match_confidence", "decision": decision})
     return {"route_decision": decision, "agent_trace": trace}
+
+
+async def human_review_gate_node(state: PipelineState) -> dict[str, Any]:
+    """
+    Interrupts workflow execution and persists checkpoint so a human moderator can
+    approve or reject escalation, then resume the exact workflow thread.
+    """
+    upsert_agent_run(
+        institution_id=state["institution_id"],
+        trigger_item_id=state["item_id"],
+        idempotency_key=state["idempotency_key"],
+        workflow_type="report_investigation",
+        current_node="human_review_gate",
+        status="waiting_for_input",
+        retry_count=state.get("retry_count", 0),
+        is_simulated=state.get("is_simulated", False),
+        state_snapshot={"awaiting": "human_moderator_review"},
+    )
+    decision = interrupt({
+        "reason": "Human moderator review requested",
+        "item_id": state["item_id"],
+        "ranked_matches": state.get("ranked_matches") or [],
+    })
+    trace = list(state.get("agent_trace") or [])
+    trace.append({"agent": "Supervisor Agent", "task": "human_review_resumed", "decision": decision})
+    approved = bool(isinstance(decision, dict) and decision.get("approved", True))
+    return {
+        "human_review_decision": decision if isinstance(decision, dict) else {"approved": approved},
+        "route_decision": "promising" if approved else "low_confidence",
+        "agent_trace": trace,
+    }
 
 
 async def verification_prep_node(state: PipelineState) -> dict[str, Any]:
@@ -350,6 +435,8 @@ async def recovery_agent_node(state: PipelineState) -> dict[str, Any]:
 
 
 async def finalize_node(state: PipelineState) -> dict[str, Any]:
+    if state.get("already_completed"):
+        return {}
     final_status = "failed" if state.get("error_message") else "completed"
     upsert_agent_run(
         institution_id=state["institution_id"],
@@ -369,6 +456,10 @@ async def finalize_node(state: PipelineState) -> dict[str, Any]:
     return {}
 
 
+def route_after_receive(state: PipelineState) -> str:
+    return "already_done" if state.get("already_completed") else "vision"
+
+
 def route_after_vision(state: PipelineState) -> str:
     if state.get("error_message"):
         if state.get("retry_count", 0) <= state.get("max_retries", 2):
@@ -378,22 +469,36 @@ def route_after_vision(state: PipelineState) -> str:
 
 
 def route_after_eval(state: PipelineState) -> str:
+    dec = state.get("route_decision")
+    if dec == "human_review":
+        return "human_review"
+    if dec == "promising":
+        return "promising"
+    return "low_confidence"
+
+
+def route_after_human_review(state: PipelineState) -> str:
     return "promising" if state.get("route_decision") == "promising" else "low_confidence"
 
 
-def build_findly_graph():
+def build_findly_graph(checkpointer: Optional[FindlyDurableCheckpointer] = None):
     builder = StateGraph(PipelineState)
     builder.add_node("supervisor_receive", supervisor_receive_node)
     builder.add_node("vision_agent", vision_agent_node)
     builder.add_node("matching_agent", matching_agent_node)
     builder.add_node("supervisor_evaluate", supervisor_evaluate_node)
+    builder.add_node("human_review_gate", human_review_gate_node)
     builder.add_node("verification_agent", verification_prep_node)
     builder.add_node("notification_agent", notification_agent_node)
     builder.add_node("recovery_agent", recovery_agent_node)
     builder.add_node("finalize", finalize_node)
 
     builder.add_edge(START, "supervisor_receive")
-    builder.add_edge("supervisor_receive", "vision_agent")
+    builder.add_conditional_edges(
+        "supervisor_receive",
+        route_after_receive,
+        {"already_done": END, "vision": "vision_agent"},
+    )
     builder.add_conditional_edges(
         "vision_agent",
         route_after_vision,
@@ -408,17 +513,28 @@ def build_findly_graph():
         "supervisor_evaluate",
         route_after_eval,
         {
+            "human_review": "human_review_gate",
             "promising": "verification_agent",
             "low_confidence": "finalize",
         },
+    )
+    builder.add_conditional_edges(
+        "human_review_gate",
+        route_after_human_review,
+        {"promising": "verification_agent", "low_confidence": "finalize"},
     )
     builder.add_edge("verification_agent", "notification_agent")
     builder.add_edge("notification_agent", "recovery_agent")
     builder.add_edge("recovery_agent", "finalize")
     builder.add_edge("finalize", END)
 
-    memory = MemorySaver()
-    return builder.compile(checkpointer=memory)
+    return builder.compile(checkpointer=checkpointer or FindlyDurableCheckpointer())
 
 
-findly_workflow = build_findly_graph()
+durable_checkpointer = FindlyDurableCheckpointer()
+findly_workflow = build_findly_graph(durable_checkpointer)
+
+
+async def resume_workflow_from_review(thread_id: str, approved: bool, notes: str = "") -> dict[str, Any]:
+    config = {"configurable": {"thread_id": thread_id}}
+    return await findly_workflow.ainvoke(Command(resume={"approved": approved, "notes": notes}), config=config)

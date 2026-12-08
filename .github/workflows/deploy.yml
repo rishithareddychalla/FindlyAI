@@ -1,0 +1,112 @@
+name: Findly AI Deploy (Staging -> Production Approval)
+
+on:
+  push:
+    branches: [staging, main]
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: Deployment target
+        required: true
+        default: staging
+        type: choice
+        options: [staging, production]
+
+jobs:
+  guard-destructive-migrations:
+    name: Guard Against Destructive SQL Migrations
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check migrations for destructive statements
+        run: |
+          if grep -rnEi "DROP[[:space:]]+TABLE|DROP[[:space:]]+SCHEMA|TRUNCATE[[:space:]]+" supabase/migrations/; then
+            echo "Destructive SQL migration detected! Requires manual DBA intervention."
+            exit 1
+          fi
+          node scripts/validate-migrations.mjs
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: guard-destructive-migrations
+    if: github.ref_name == 'staging' || github.ref_name == 'main' || github.event.inputs.target_environment == 'staging' || github.event.inputs.target_environment == 'production'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Controlled Staging Database Migration
+        if: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' && secrets.SUPABASE_STAGING_PROJECT_ID != '' }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_STAGING_DB_PASSWORD }}
+        run: |
+          npx supabase link --project-ref "${{ secrets.SUPABASE_STAGING_PROJECT_ID }}"
+          npx supabase db push
+
+      - name: Deploy Staging Frontend (Vercel Preview)
+        if: ${{ secrets.VERCEL_TOKEN != '' }}
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx vercel pull --yes --environment=preview --token="$VERCEL_TOKEN"
+          npx vercel build --token="$VERCEL_TOKEN"
+          npx vercel deploy --prebuilt --token="$VERCEL_TOKEN"
+
+      - name: Trigger Render Staging Deploys
+        run: |
+          if [ -n "${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}"; fi
+          if [ -n "${{ secrets.RENDER_STAGING_AI_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_STAGING_AI_DEPLOY_HOOK }}"; fi
+
+      - name: Staging Smoke Checks
+        run: |
+          if [ -n "${{ vars.STAGING_API_URL }}" ]; then curl -fsS "${{ vars.STAGING_API_URL }}/api/v1/health" | grep '"status":"ok"'; fi
+          if [ -n "${{ vars.STAGING_AI_URL }}" ]; then curl -fsS "${{ vars.STAGING_AI_URL }}/health" | grep '"status":"ok"'; fi
+
+  deploy-production:
+    name: Deploy to Production (Requires Approval)
+    needs: deploy-staging
+    if: github.ref_name == 'main' || github.event.inputs.target_environment == 'production'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Controlled Production Database Migration
+        if: ${{ secrets.SUPABASE_ACCESS_TOKEN != '' && secrets.SUPABASE_PROJECT_ID != '' }}
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          npx supabase link --project-ref "${{ secrets.SUPABASE_PROJECT_ID }}"
+          npx supabase db push
+
+      - name: Deploy Production Frontend (Vercel)
+        if: ${{ secrets.VERCEL_TOKEN != '' }}
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+          npx vercel build --prod --token="$VERCEL_TOKEN"
+          npx vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
+
+      - name: Trigger Render Production Deploys
+        run: |
+          if [ -n "${{ secrets.RENDER_API_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_API_DEPLOY_HOOK }}"; fi
+          if [ -n "${{ secrets.RENDER_AI_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_AI_DEPLOY_HOOK }}"; fi
+
+      - name: Production Smoke Checks
+        run: |
+          if [ -n "${{ vars.API_BASE_URL }}" ]; then curl -fsS "${{ vars.API_BASE_URL }}/api/v1/health" | grep '"status":"ok"'; fi
+          if [ -n "${{ vars.AI_ENGINE_URL }}" ]; then curl -fsS "${{ vars.AI_ENGINE_URL }}/health" | grep '"status":"ok"'; fi
+          if [ -n "${{ vars.FRONTEND_URL }}" ]; then curl -fsS -I "${{ vars.FRONTEND_URL }}" | head -n 1; fi

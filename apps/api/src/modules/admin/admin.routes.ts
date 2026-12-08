@@ -175,7 +175,20 @@ adminRouter.patch('/users/:id/suspend', async (req, res, next) => {
     if (req.params.id === req.user!.id) {
       throw new AppError('You cannot suspend your own account.', 400, 'SELF_SUSPEND_FORBIDDEN');
     }
+
     const supabase = getSupabaseAdmin();
+    const { data: targetUser } = await supabase
+      .from('profiles')
+      .select('id, role')
+      .eq('id', req.params.id)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+
+    if (!targetUser) throw new AppError('User not found.', 404, 'USER_NOT_FOUND');
+    if (targetUser.role === 'admin' && req.user!.role !== 'admin') {
+      throw new AppError('Moderators cannot suspend institution administrators.', 403, 'TARGET_IS_ADMIN_FORBIDDEN');
+    }
+
     const { data, error } = await supabase
       .from('profiles')
       .update({

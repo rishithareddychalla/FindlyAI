@@ -1,4 +1,6 @@
+import crypto from 'crypto';
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { getSupabaseAdmin } from '../../config/supabase.js';
 import { requireAuth } from '../../middleware/auth.js';
@@ -379,6 +381,176 @@ recoveryRouter.patch('/:id/complete', requireAuth, async (req, res, next) => {
     }
 
     res.json({ recovery: updated, fullyCompleted });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Feature 5: Secure One-Time QR Handover (generate by claimant, verify by finder/staff)
+recoveryRouter.post('/:id/qr/generate', requireAuth, async (req, res, next) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data: rec } = await supabase
+      .from('recovery_requests')
+      .select('id, institution_id, claimant_id, status')
+      .eq('id', req.params.id)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+
+    if (!rec) throw new AppError('Recovery request not found.', 404, 'RECOVERY_NOT_FOUND');
+    if (rec.claimant_id !== req.user!.id) {
+      throw new AppError('Only the verified claimant can generate the one-time handover QR token.', 403, 'FORBIDDEN');
+    }
+    if (rec.status === 'completed' || rec.status === 'cancelled') {
+      throw new AppError('Recovery request is already closed.', 400, 'RECOVERY_CLOSED');
+    }
+
+    const rawToken = `FINDLY-QR-${crypto.randomBytes(16).toString('hex').toUpperCase()}`;
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+
+    const { error } = await supabase
+      .from('recovery_requests')
+      .update({
+        qr_token_hash: tokenHash,
+        qr_expires_at: expiresAt,
+        qr_used_at: null,
+        qr_failed_attempts: 0,
+      })
+      .eq('id', rec.id);
+
+    if (error) throw new AppError(error.message, 500, 'QR_GENERATE_FAILED');
+
+    await writeAuditLog({
+      institutionId: req.user!.institutionId,
+      actorId: req.user!.id,
+      action: 'recovery.qr.generated',
+      resourceType: 'recovery_request',
+      resourceId: rec.id,
+      ipAddress: req.ip ?? null,
+    });
+
+    res.json({
+      recoveryId: rec.id,
+      qrToken: rawToken,
+      qrPayload: JSON.stringify({ recoveryId: rec.id, token: rawToken }),
+      expiresAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const verifyQrSchema = z.object({
+  token: z.string().min(10),
+});
+
+const qrVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: {
+      code: 'QR_RATE_LIMITED',
+      message: 'Too many QR verification attempts. Please wait before trying again.',
+    },
+  },
+});
+
+recoveryRouter.post('/:id/qr/verify', requireAuth, qrVerifyLimiter, async (req, res, next) => {
+  try {
+    const body = verifyQrSchema.parse(req.body);
+    const supabase = getSupabaseAdmin();
+
+    const { data: rec } = await supabase
+      .from('recovery_requests')
+      .select('*, matches(id, lost_item_id, found_item_id)')
+      .eq('id', req.params.id)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+
+    if (!rec) throw new AppError('Recovery request not found.', 404, 'RECOVERY_NOT_FOUND');
+
+    const isFinder = req.user!.id === rec.finder_id;
+    const isStaff = req.user!.role === 'admin' || req.user!.role === 'moderator';
+    if (!isFinder && !isStaff) {
+      throw new AppError('Only the finder or campus staff can scan/verify the handover QR token.', 403, 'FORBIDDEN');
+    }
+
+    if (!rec.qr_token_hash) {
+      throw new AppError('No handover QR token has been generated for this recovery.', 400, 'QR_NOT_GENERATED');
+    }
+    if (rec.qr_used_at) {
+      throw new AppError('This one-time QR token has already been used.', 400, 'QR_ALREADY_USED');
+    }
+    if (rec.qr_expires_at && new Date(rec.qr_expires_at).getTime() < Date.now()) {
+      throw new AppError('This handover QR token has expired.', 400, 'QR_EXPIRED');
+    }
+    if ((rec.qr_failed_attempts ?? 0) >= 5) {
+      throw new AppError('QR token locked due to too many failed attempts. Claimant must generate a new token.', 423, 'QR_LOCKED');
+    }
+
+    const incomingHash = crypto.createHash('sha256').update(body.token.trim()).digest('hex');
+    if (!crypto.timingSafeEqual(Buffer.from(incomingHash, 'hex'), Buffer.from(rec.qr_token_hash, 'hex'))) {
+      await supabase
+        .from('recovery_requests')
+        .update({ qr_failed_attempts: (rec.qr_failed_attempts ?? 0) + 1 })
+        .eq('id', rec.id);
+      throw new AppError('Invalid handover QR token.', 400, 'QR_INVALID');
+    }
+
+    const now = new Date().toISOString();
+    const { data: updated, error } = await supabase
+      .from('recovery_requests')
+      .update({
+        qr_used_at: now,
+        qr_verified_by: req.user!.id,
+        claimant_confirmed: true,
+        finder_confirmed: true,
+        claimant_completed: true,
+        finder_completed: true,
+        status: 'completed',
+        completed_at: now,
+      })
+      .eq('id', rec.id)
+      .select('*, handover_locations(*)')
+      .single();
+
+    if (error) throw new AppError(error.message, 500, 'QR_VERIFY_FAILED');
+
+    const matchRecord = rec.matches as unknown as { id: string; lost_item_id: string; found_item_id: string } | null;
+    if (matchRecord) {
+      await supabase.from('matches').update({ status: 'completed' }).eq('id', matchRecord.id);
+      await supabase
+        .from('items')
+        .update({ status: 'recovered' })
+        .in('id', [matchRecord.lost_item_id, matchRecord.found_item_id]);
+
+      for (const uid of [rec.claimant_id, rec.finder_id]) {
+        await dispatchNotification({
+          institutionId: req.user!.institutionId,
+          userId: uid,
+          type: 'recovery_completed',
+          title: 'QR Handover Verified & Completed',
+          message: 'One-time QR handover verification succeeded. The case is now closed.',
+          deepLink: '/recovery',
+          relatedMatchId: matchRecord.id,
+          dedupeKey: `qr_done:${rec.id}:${uid}`,
+        });
+      }
+    }
+
+    await writeAuditLog({
+      institutionId: req.user!.institutionId,
+      actorId: req.user!.id,
+      action: 'recovery.qr.verified',
+      resourceType: 'recovery_request',
+      resourceId: rec.id,
+      ipAddress: req.ip ?? null,
+    });
+
+    res.json({ verified: true, recovery: updated });
   } catch (err) {
     next(err);
   }

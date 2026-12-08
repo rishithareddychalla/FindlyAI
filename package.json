@@ -15,7 +15,9 @@
     "build": "npm run build:api && npm run build:web",
     "test:web": "npm --workspace=@findly/web run test",
     "test:api": "npm --workspace=@findly/api run test",
+    "test:cloud": "npm --workspace=@findly/api run test:cloud",
     "test": "npm run test:api && npm run test:web",
+    "validate:migrations": "node scripts/validate-migrations.mjs",
     "lint:web": "npm --workspace=@findly/web run lint",
     "demo:reset": "node scripts/demo-reset.mjs"
   },

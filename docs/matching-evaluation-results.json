@@ -1,0 +1,221 @@
+{
+  "splits": {
+    "development": {
+      "lost_queries": 12,
+      "found_candidates": 30,
+      "total_pairs": 360,
+      "strategies": {
+        "image_only": {
+          "precision_at_3": 0.2778,
+          "recall_at_3": 0.8333,
+          "precision_at_5": 0.1667,
+          "recall_at_5": 0.8333,
+          "mrr": 0.6409,
+          "ndcg_at_5": 0.6796,
+          "classification_precision": 0.2,
+          "classification_recall": 0.0833,
+          "false_positive_rate": 0.0115,
+          "tp": 1,
+          "fp": 4,
+          "fn": 11,
+          "tn": 344
+        },
+        "text_only": {
+          "precision_at_3": 0.2778,
+          "recall_at_3": 0.8333,
+          "precision_at_5": 0.1667,
+          "recall_at_5": 0.8333,
+          "mrr": 0.5539,
+          "ndcg_at_5": 0.6161,
+          "classification_precision": 0.3333,
+          "classification_recall": 0.1667,
+          "false_positive_rate": 0.0115,
+          "tp": 2,
+          "fp": 4,
+          "fn": 10,
+          "tn": 344
+        },
+        "hybrid": {
+          "precision_at_3": 0.3056,
+          "recall_at_3": 0.9167,
+          "precision_at_5": 0.1833,
+          "recall_at_5": 0.9167,
+          "mrr": 0.6528,
+          "ndcg_at_5": 0.7103,
+          "classification_precision": 0.25,
+          "classification_recall": 0.0833,
+          "false_positive_rate": 0.0086,
+          "tp": 1,
+          "fp": 3,
+          "fn": 11,
+          "tn": 345
+        },
+        "full_reranker": {
+          "precision_at_3": 0.3333,
+          "recall_at_3": 1.0,
+          "precision_at_5": 0.2,
+          "recall_at_5": 1.0,
+          "mrr": 0.9444,
+          "ndcg_at_5": 0.9583,
+          "classification_precision": 0.5217,
+          "classification_recall": 1.0,
+          "false_positive_rate": 0.0316,
+          "tp": 12,
+          "fp": 11,
+          "fn": 0,
+          "tn": 337
+        }
+      }
+    },
+    "validation": {
+      "lost_queries": 12,
+      "found_candidates": 30,
+      "total_pairs": 360,
+      "strategies": {
+        "image_only": {
+          "precision_at_3": 0.2222,
+          "recall_at_3": 0.6667,
+          "precision_at_5": 0.1333,
+          "recall_at_5": 0.6667,
+          "mrr": 0.4482,
+          "ndcg_at_5": 0.4712,
+          "classification_precision": 0.1667,
+          "classification_recall": 0.0833,
+          "false_positive_rate": 0.0144,
+          "tp": 1,
+          "fp": 5,
+          "fn": 11,
+          "tn": 343
+        },
+        "text_only": {
+          "precision_at_3": 0.2778,
+          "recall_at_3": 0.8333,
+          "precision_at_5": 0.1667,
+          "recall_at_5": 0.8333,
+          "mrr": 0.5972,
+          "ndcg_at_5": 0.6488,
+          "classification_precision": 0.3846,
+          "classification_recall": 0.4167,
+          "false_positive_rate": 0.023,
+          "tp": 5,
+          "fp": 8,
+          "fn": 7,
+          "tn": 340
+        },
+        "hybrid": {
+          "precision_at_3": 0.3056,
+          "recall_at_3": 0.9167,
+          "precision_at_5": 0.1833,
+          "recall_at_5": 0.9167,
+          "mrr": 0.5926,
+          "ndcg_at_5": 0.6686,
+          "classification_precision": 0.2222,
+          "classification_recall": 0.1667,
+          "false_positive_rate": 0.0201,
+          "tp": 2,
+          "fp": 7,
+          "fn": 10,
+          "tn": 341
+        },
+        "full_reranker": {
+          "precision_at_3": 0.3333,
+          "recall_at_3": 1.0,
+          "precision_at_5": 0.2,
+          "recall_at_5": 1.0,
+          "mrr": 0.9583,
+          "ndcg_at_5": 0.9692,
+          "classification_precision": 0.5,
+          "classification_recall": 1.0,
+          "false_positive_rate": 0.0345,
+          "tp": 12,
+          "fp": 12,
+          "fn": 0,
+          "tn": 336
+        }
+      }
+    },
+    "test": {
+      "lost_queries": 16,
+      "found_candidates": 40,
+      "total_pairs": 640,
+      "strategies": {
+        "image_only": {
+          "precision_at_3": 0.2292,
+          "recall_at_3": 0.6875,
+          "precision_at_5": 0.1375,
+          "recall_at_5": 0.6875,
+          "mrr": 0.3867,
+          "ndcg_at_5": 0.4472,
+          "classification_precision": 0.2857,
+          "classification_recall": 0.125,
+          "false_positive_rate": 0.008,
+          "tp": 2,
+          "fp": 5,
+          "fn": 14,
+          "tn": 619
+        },
+        "text_only": {
+          "precision_at_3": 0.2292,
+          "recall_at_3": 0.6875,
+          "precision_at_5": 0.1375,
+          "recall_at_5": 0.6875,
+          "mrr": 0.4827,
+          "ndcg_at_5": 0.5178,
+          "classification_precision": 0.3333,
+          "classification_recall": 0.125,
+          "false_positive_rate": 0.0064,
+          "tp": 2,
+          "fp": 4,
+          "fn": 14,
+          "tn": 620
+        },
+        "hybrid": {
+          "precision_at_3": 0.2292,
+          "recall_at_3": 0.6875,
+          "precision_at_5": 0.1625,
+          "recall_at_5": 0.8125,
+          "mrr": 0.4687,
+          "ndcg_at_5": 0.5431,
+          "classification_precision": 0.2857,
+          "classification_recall": 0.125,
+          "false_positive_rate": 0.008,
+          "tp": 2,
+          "fp": 5,
+          "fn": 14,
+          "tn": 619
+        },
+        "full_reranker": {
+          "precision_at_3": 0.3333,
+          "recall_at_3": 1.0,
+          "precision_at_5": 0.2,
+          "recall_at_5": 1.0,
+          "mrr": 0.9375,
+          "ndcg_at_5": 0.9539,
+          "classification_precision": 0.4211,
+          "classification_recall": 1.0,
+          "false_positive_rate": 0.0353,
+          "tp": 16,
+          "fp": 22,
+          "fn": 0,
+          "tn": 602
+        }
+      }
+    }
+  },
+  "test_summary": {
+    "total_pairs_evaluated": 640,
+    "precision_at_3": 0.3333,
+    "recall_at_3": 1.0,
+    "precision_at_5": 0.2,
+    "recall_at_5": 1.0,
+    "mrr": 0.9375,
+    "ndcg_at_5": 0.9539,
+    "classification_precision": 0.4211,
+    "classification_recall": 1.0,
+    "false_positive_rate": 0.0353,
+    "tp": 16,
+    "fp": 22,
+    "fn": 0,
+    "tn": 602
+  }
+}

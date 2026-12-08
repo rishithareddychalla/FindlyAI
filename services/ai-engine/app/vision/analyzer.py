@@ -1,17 +1,36 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
+import re
 from typing import Any, Optional
+
 import httpx
 from PIL import Image
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config.settings import get_settings
 from app.embeddings.clip_embedder import get_clip_embedder
 from app.models.schemas import VisionAnalysisOutput
 
 logger = logging.getLogger(__name__)
+
+
+class GeminiVisionPayload(BaseModel):
+    """Strict Pydantic schema applied to raw Gemini Vision JSON before acceptance."""
+
+    category: str = Field(min_length=1, max_length=80)
+    object_name: str = Field(min_length=1, max_length=160)
+    colors: list[str] = Field(default_factory=list)
+    brand: Optional[str] = None
+    model: Optional[str] = None
+    visible_features: list[str] = Field(default_factory=list)
+    shape: Optional[str] = None
+    material: Optional[str] = None
+    confidence: float = Field(default=0.7, ge=0.0, le=1.0)
+
 
 VISION_PROMPT = """
 You are Findly AI's Vision Intelligence Agent for a campus lost-and-found system.
@@ -33,16 +52,79 @@ CRITICAL RULES:
 """
 
 
+def parse_gemini_json_strict(raw_text: str) -> GeminiVisionPayload:
+    """Strips optional markdown code fences and validates against GeminiVisionPayload."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("Gemini output must be a JSON object")
+    return GeminiVisionPayload.model_validate(data)
+
+
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("429", "rate limit", "resource exhausted", "timeout", "503", "502", "temporarily"))
+
+
 async def fetch_image_bytes(url: str, timeout_seconds: int = 15) -> bytes:
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True) as client:
         resp = await client.get(url)
         resp.raise_for_status()
         if len(resp.content) > 12 * 1024 * 1024:
             raise ValueError("Image exceeds 12MB safety limit")
-        # Validate image readability with Pillow
         img = Image.open(io.BytesIO(resp.content))
         img.verify()
         return resp.content
+
+
+async def _call_gemini_vision_with_retry(
+    image_bytes: bytes,
+    mime_type: str,
+    api_key: str,
+    model_name: str,
+    timeout_seconds: int,
+    max_retries: int = 2,
+) -> GeminiVisionPayload:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    last_err: Optional[Exception] = None
+
+    for attempt in range(max_retries + 1):
+        try:
+            coro = asyncio.to_thread(
+                client.models.generate_content,
+                model=model_name,
+                contents=[
+                    types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                    VISION_PROMPT,
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.1,
+                ),
+            )
+            response = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            return parse_gemini_json_strict(response.text or "")
+        except (json.JSONDecodeError, ValidationError, ValueError) as val_err:
+            # Malformed/incomplete model output: retry once then fail cleanly
+            last_err = val_err
+            if attempt >= max_retries:
+                raise
+            await asyncio.sleep(0.3 * (attempt + 1))
+        except Exception as exc:
+            last_err = exc
+            if attempt < max_retries and _is_transient_gemini_error(exc):
+                await asyncio.sleep(0.8 * (2**attempt))
+                continue
+            raise
+
+    assert last_err is not None
+    raise last_err
 
 
 async def analyze_item_image(
@@ -84,38 +166,28 @@ async def analyze_item_image(
             embedding_generated = True
             embedding_model = f"{settings.openclip_model}:{settings.openclip_pretrained}"
 
-    # Gemini Vision extraction
+    # Gemini Vision extraction with strict schema validation & bounded retries
     if settings.is_gemini_configured() and image_bytes is not None:
         try:
-            from google import genai
-            from google.genai import types
-
-            client = genai.Client(api_key=settings.gemini_api_key)
             img = Image.open(io.BytesIO(image_bytes))
             mime = f"image/{(img.format or 'JPEG').lower()}"
-
-            response = client.models.generate_content(
-                model=settings.gemini_model,
-                contents=[
-                    types.Part.from_bytes(data=image_bytes, mime_type=mime),
-                    VISION_PROMPT,
-                ],
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
+            parsed = await _call_gemini_vision_with_retry(
+                image_bytes=image_bytes,
+                mime_type=mime,
+                api_key=settings.gemini_api_key,
+                model_name=settings.gemini_model,
+                timeout_seconds=settings.ai_request_timeout_seconds,
             )
-            raw_json = json.loads(response.text or "{}")
             return VisionAnalysisOutput(
-                category=raw_json.get("category") or meta.get("category") or "Other",
-                object_name=raw_json.get("object_name") or meta.get("title") or "Unknown object",
-                colors=raw_json.get("colors") or [],
-                brand=raw_json.get("brand"),
-                model=raw_json.get("model"),
-                visible_features=raw_json.get("visible_features") or [],
-                shape=raw_json.get("shape"),
-                material=raw_json.get("material"),
-                confidence=float(raw_json.get("confidence", 0.75)),
+                category=parsed.category,
+                object_name=parsed.object_name,
+                colors=[c.lower() for c in parsed.colors],
+                brand=parsed.brand,
+                model=parsed.model,
+                visible_features=parsed.visible_features,
+                shape=parsed.shape,
+                material=parsed.material,
+                confidence=parsed.confidence,
                 image_embedding=embedding,
                 embedding_model=embedding_model,
                 embedding_generated=embedding_generated,
@@ -123,7 +195,7 @@ async def analyze_item_image(
                 provider="gemini+openclip" if embedding_generated else "gemini",
             )
         except Exception as exc:
-            logger.error("Gemini Vision call failed: %s", exc)
+            logger.error("Gemini Vision call failed after retries: %s", exc)
             if not settings.demo_mode:
                 return VisionAnalysisOutput(
                     category=meta.get("category") or "Other",
@@ -137,12 +209,10 @@ async def analyze_item_image(
                     embedding_generated=embedding_generated,
                     analysis_status="failed",
                     provider="gemini",
-                    error_message=str(exc),
+                    error_message=f"Gemini Vision failed: {exc}",
                 )
 
-    # Explicitly handle missing Gemini API key
     if settings.demo_mode:
-        # Demo fallback: clearly labelled as demo_fallback, never pretends to be Gemini Vision
         colors = [c.strip().lower() for c in str(meta.get("color") or "").split(",") if c.strip()]
         features = [f.strip() for f in str(meta.get("distinguishing_features") or "").split(",") if f.strip()]
         return VisionAnalysisOutput(

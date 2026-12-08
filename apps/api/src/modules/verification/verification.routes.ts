@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { getSupabaseAdmin } from '../../config/supabase.js';
 import { requireAuth, requireRole } from '../../middleware/auth.js';
@@ -9,6 +10,15 @@ import { dispatchNotification } from '../../services/notifications.js';
 import { decryptSensitiveText, encryptSensitiveText } from '../../utils/crypto.js';
 
 export const verificationRouter = Router();
+
+function toSafeQuestion(q: Record<string, unknown>) {
+  return {
+    id: q.id,
+    question_order: q.question_order,
+    question_text: q.question_text,
+    clue_category: q.clue_category,
+  };
+}
 
 verificationRouter.post('/:matchId/start', requireAuth, async (req, res, next) => {
   try {
@@ -145,7 +155,10 @@ verificationRouter.post('/:matchId/start', requireAuth, async (req, res, next) =
       dedupeKey: `verif_req:${session.id}`,
     });
 
-    res.status(201).json({ session, questions: insertedQuestions ?? [] });
+    res.status(201).json({
+      session,
+      questions: (insertedQuestions ?? []).map((q) => toSafeQuestion(q as unknown as Record<string, unknown>)),
+    });
   } catch (err) {
     next(err);
   }
@@ -185,7 +198,11 @@ verificationRouter.get('/:sessionId/questions', requireAuth, async (req, res, ne
       .eq('id', session.match_id)
       .single();
 
-    res.json({ session, questions: questions ?? [], match });
+    res.json({
+      session,
+      questions: (questions ?? []).map((q) => toSafeQuestion(q as unknown as Record<string, unknown>)),
+      match,
+    });
   } catch (err) {
     next(err);
   }
@@ -202,7 +219,20 @@ const submitAnswersSchema = z.object({
     .min(1),
 });
 
-verificationRouter.post('/:sessionId/answers', requireAuth, async (req, res, next) => {
+const verificationAnswerLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: {
+      code: 'VERIFICATION_RATE_LIMITED',
+      message: 'Too many verification attempts. Please wait before trying again.',
+    },
+  },
+});
+
+verificationRouter.post('/:sessionId/answers', requireAuth, verificationAnswerLimiter, async (req, res, next) => {
   try {
     const body = submitAnswersSchema.parse(req.body);
     const supabase = getSupabaseAdmin();

@@ -9,8 +9,9 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { supabase } from '@/lib/supabase';
 import { ActivityTimeline } from '@/components/findly/ActivityTimeline';
 import { ConfidenceIndicator } from '@/components/findly/ConfidenceIndicator';
 import { ConfirmationDialog } from '@/components/findly/ConfirmationDialog';
@@ -43,7 +44,25 @@ export function MatchInvestigationPage() {
     queryKey: ['match-detail', id],
     queryFn: () => api.get<MatchDetailResponse>(`/matches/${id}`),
     enabled: Boolean(id),
+    refetchInterval: 8000,
   });
+
+  // Feature 3: Live AI Investigation Room realtime stream
+  useEffect(() => {
+    if (!supabase || !id) return;
+    const channel = supabase
+      .channel(`investigation-room:${id}`)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'agent_events' }, () => {
+        queryClient.invalidateQueries({ queryKey: ['match-detail', id] });
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'matches', filter: `id=eq.${id}` }, () => {
+        queryClient.invalidateQueries({ queryKey: ['match-detail', id] });
+      })
+      .subscribe();
+    return () => {
+      supabase?.removeChannel(channel);
+    };
+  }, [id, queryClient]);
 
   const startVerification = useMutation({
     mutationFn: () => api.post<{ session: VerificationSession }>(`/verification/${id}/start`),
@@ -89,10 +108,11 @@ export function MatchInvestigationPage() {
             <Badge variant={match.status === 'verified' || match.status === 'completed' ? 'success' : 'default'}>
               {match.status.replace(/_/g, ' ')}
             </Badge>
+            <Badge variant="secondary">Live Investigation Room</Badge>
             <Badge variant="outline">Recommendation: {match.recommendation}</Badge>
             {match.is_simulated && <Badge variant="warning">Demo Fallback</Badge>}
           </div>
-          <h1 className="text-2xl font-bold tracking-tight">Match Investigation</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Live AI Investigation Room</h1>
           <p className="text-xs text-muted-foreground">
             {match.status === 'verified' || match.status === 'completed'
               ? 'Ownership verified through private clue challenge.'

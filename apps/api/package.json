@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "test": "vitest run",
+    "test:cloud": "vitest run --config vitest.cloud.config.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

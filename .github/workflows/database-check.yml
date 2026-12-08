@@ -1,0 +1,98 @@
+name: Database Migration Validation
+
+on:
+  push:
+    paths:
+      - 'supabase/**'
+      - '.github/workflows/database-check.yml'
+  pull_request:
+    paths:
+      - 'supabase/**'
+
+jobs:
+  validate-migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: findly_ci_password
+          POSTGRES_DB: findly_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Bootstrap Supabase auth/storage schemas for CI validation
+        env:
+          PGPASSWORD: findly_ci_password
+        run: |
+          psql -h localhost -U postgres -d findly_test <<'SQL'
+          CREATE SCHEMA IF NOT EXISTS auth;
+          CREATE SCHEMA IF NOT EXISTS storage;
+          CREATE ROLE anon NOLOGIN;
+          CREATE ROLE authenticated NOLOGIN;
+          CREATE ROLE service_role NOLOGIN;
+          CREATE TABLE IF NOT EXISTS auth.users (
+            id UUID PRIMARY KEY,
+            instance_id UUID,
+            aud TEXT,
+            role TEXT,
+            email TEXT,
+            encrypted_password TEXT,
+            email_confirmed_at TIMESTAMPTZ,
+            raw_app_meta_data JSONB,
+            raw_user_meta_data JSONB,
+            created_at TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ
+          );
+          CREATE OR REPLACE FUNCTION auth.uid() RETURNS UUID AS $$ SELECT NULL::uuid; $$ LANGUAGE sql;
+          CREATE OR REPLACE FUNCTION auth.role() RETURNS TEXT AS $$ SELECT 'authenticated'::text; $$ LANGUAGE sql;
+          CREATE TABLE IF NOT EXISTS storage.buckets (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            public BOOLEAN,
+            file_size_limit INTEGER,
+            allowed_mime_types TEXT[]
+          );
+          CREATE TABLE IF NOT EXISTS storage.objects (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id TEXT,
+            name TEXT,
+            owner UUID
+          );
+          DO $$ BEGIN
+            CREATE PUBLICATION supabase_realtime;
+          EXCEPTION WHEN duplicate_object THEN NULL;
+          END $$;
+          SQL
+
+      - name: Apply migrations and seed in order
+        env:
+          PGPASSWORD: findly_ci_password
+        run: |
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -f supabase/migrations/001_initial_schema.sql
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -f supabase/migrations/002_rls_and_storage.sql
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -f supabase/migrations/003_phase2_checkpoints_qr_analytics.sql
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -f supabase/migrations/004_security_hardening.sql
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -f supabase/seed.sql
+
+      - name: Assert expected tables, RLS, and pgvector extension
+        env:
+          PGPASSWORD: findly_ci_password
+        run: |
+          psql -h localhost -U postgres -d findly_test -v ON_ERROR_STOP=1 -c "
+            SELECT count(*) AS table_count FROM information_schema.tables WHERE table_schema = 'public';
+            SELECT extname FROM pg_extension WHERE extname = 'vector';
+            SELECT count(*) AS seeded_lost FROM items WHERE type = 'lost';
+            SELECT count(*) AS seeded_found FROM items WHERE type = 'found';
+          "

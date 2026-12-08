@@ -18,12 +18,20 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: AI_SERVICE_URL
         sync: false
       - key: AI_SERVICE_SECRET
         sync: false
+      - key: PRIVATE_CLUE_ENCRYPTION_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: DEMO_MODE
+        value: "false"
 
   - type: web
     name: findly-ai-engine
@@ -40,3 +48,5 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
+      - key: DEMO_MODE
+        value: "false"

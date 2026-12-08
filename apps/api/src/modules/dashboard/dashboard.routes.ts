@@ -284,3 +284,90 @@ dashboardRouter.get('/overview', requireAuth, async (req, res, next) => {
     next(err);
   }
 });
+
+// Feature 6: Campus Lost-Item Hotspot Analytics
+dashboardRouter.get('/hotspots', requireAuth, async (req, res, next) => {
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data: items, error } = await supabase
+      .from('items')
+      .select('id, type, category, building, campus_id, latitude, longitude, event_timestamp, created_at, status')
+      .eq('institution_id', req.user!.institutionId)
+      .eq('is_draft', false)
+      .eq('is_removed', false);
+
+    if (error) throw new AppError(error.message, 500, 'HOTSPOTS_FETCH_FAILED');
+
+    const byBuilding: Record<
+      string,
+      {
+        building: string;
+        lostCount: number;
+        foundCount: number;
+        totalCount: number;
+        topCategories: Record<string, number>;
+        latSum: number;
+        lngSum: number;
+        coordCount: number;
+      }
+    > = {};
+
+    const hourBuckets: Record<number, number> = {};
+
+    for (const item of items ?? []) {
+      const bld = (item.building || 'Unspecified Area').trim();
+      if (!byBuilding[bld]) {
+        byBuilding[bld] = {
+          building: bld,
+          lostCount: 0,
+          foundCount: 0,
+          totalCount: 0,
+          topCategories: {},
+          latSum: 0,
+          lngSum: 0,
+          coordCount: 0,
+        };
+      }
+      const entry = byBuilding[bld];
+      entry.totalCount += 1;
+      if (item.type === 'lost') entry.lostCount += 1;
+      else entry.foundCount += 1;
+      entry.topCategories[item.category] = (entry.topCategories[item.category] ?? 0) + 1;
+      if (typeof item.latitude === 'number' && typeof item.longitude === 'number') {
+        entry.latSum += item.latitude;
+        entry.lngSum += item.longitude;
+        entry.coordCount += 1;
+      }
+
+      const ts = item.event_timestamp || item.created_at;
+      if (ts) {
+        const h = new Date(ts).getHours();
+        hourBuckets[h] = (hourBuckets[h] ?? 0) + 1;
+      }
+    }
+
+    const hotspots = Object.values(byBuilding)
+      .map((b) => {
+        const sortedCats = Object.entries(b.topCategories).sort((a, z) => z[1] - a[1]);
+        return {
+          building: b.building,
+          lostCount: b.lostCount,
+          foundCount: b.foundCount,
+          totalCount: b.totalCount,
+          topCategory: sortedCats[0]?.[0] ?? 'Other',
+          latitude: b.coordCount > 0 ? Number((b.latSum / b.coordCount).toFixed(5)) : null,
+          longitude: b.coordCount > 0 ? Number((b.lngSum / b.coordCount).toFixed(5)) : null,
+        };
+      })
+      .sort((a, b) => b.lostCount - a.lostCount || b.totalCount - a.totalCount);
+
+    const hourlyTrend = Array.from({ length: 24 }, (_, hour) => ({
+      hour: `${String(hour).padStart(2, '0')}:00`,
+      reports: hourBuckets[hour] ?? 0,
+    }));
+
+    res.json({ hotspots, hourlyTrend });
+  } catch (err) {
+    next(err);
+  }
+});

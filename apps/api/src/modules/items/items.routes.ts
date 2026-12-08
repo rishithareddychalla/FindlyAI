@@ -9,6 +9,7 @@ import { AppError } from '../../middleware/errorHandler.js';
 import { aiClient } from '../../services/aiClient.js';
 import { writeAuditLog } from '../../services/audit.js';
 import { decryptSensitiveText, encryptSensitiveText } from '../../utils/crypto.js';
+import { validateImageMagicBytes } from '../../utils/fileValidation.js';
 
 export const itemsRouter = Router();
 
@@ -194,6 +195,16 @@ itemsRouter.post('/lost', requireAuth, async (req, res, next) => {
     const body = lostItemSchema.parse(req.body);
     const supabase = getSupabaseAdmin();
 
+    const { data: campusRow } = await supabase
+      .from('campuses')
+      .select('id')
+      .eq('id', body.campusId)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+    if (!campusRow) {
+      throw new AppError('Invalid campus for your institution.', 403, 'CROSS_TENANT_CAMPUS_FORBIDDEN');
+    }
+
     const privateCluesEncrypted = body.privateClues?.trim()
       ? encryptSensitiveText(body.privateClues.trim())
       : null;
@@ -257,6 +268,16 @@ itemsRouter.post('/found', requireAuth, async (req, res, next) => {
   try {
     const body = foundItemSchema.parse(req.body);
     const supabase = getSupabaseAdmin();
+
+    const { data: campusRow } = await supabase
+      .from('campuses')
+      .select('id')
+      .eq('id', body.campusId)
+      .eq('institution_id', req.user!.institutionId)
+      .maybeSingle();
+    if (!campusRow) {
+      throw new AppError('Invalid campus for your institution.', 403, 'CROSS_TENANT_CAMPUS_FORBIDDEN');
+    }
 
     const title = body.title?.trim() || `Found ${body.color ? `${body.color} ` : ''}${body.category}`;
     const privateObsEncrypted = body.privateObservations?.trim()
@@ -576,6 +597,12 @@ itemsRouter.post('/:id/images', requireAuth, upload.array('images', 5), async (r
       throw new AppError('At least one image file is required.', 400, 'NO_FILES_UPLOADED');
     }
 
+    for (const file of files) {
+      if (!validateImageMagicBytes(file.buffer, file.mimetype)) {
+        throw new AppError('Uploaded file content does not match declared image format.', 400, 'INVALID_IMAGE_SIGNATURE');
+      }
+    }
+
     const uploadedRecords = [];
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -621,6 +648,133 @@ itemsRouter.post('/:id/images', requireAuth, upload.array('images', 5), async (r
     }
 
     res.status(201).json({ images: uploadedRecords, aiPipeline });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Feature 1: Search by Image (OpenCLIP + Gemini Vision + pgvector hybrid retrieval)
+itemsRouter.post('/search-by-image', requireAuth, upload.single('image'), async (req, res, next) => {
+  try {
+    const file = req.file;
+    if (!file) {
+      throw new AppError('An image file is required for visual search.', 400, 'IMAGE_REQUIRED');
+    }
+    if (!validateImageMagicBytes(file.buffer, file.mimetype)) {
+      throw new AppError('Uploaded file content does not match declared image format.', 400, 'INVALID_IMAGE_SIGNATURE');
+    }
+    const targetType = req.body?.targetType === 'lost' ? 'lost' : 'found';
+    const queryHint = typeof req.body?.hint === 'string' ? req.body.hint : '';
+
+    const aiRes = await aiClient.searchByImage({
+      institution_id: req.user!.institutionId,
+      target_type: targetType,
+      image_base64: file.buffer.toString('base64'),
+      query_hint: queryHint,
+      limit: 12,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      throw new AppError(aiRes.error || 'Visual search AI service unavailable.', 503, 'AI_SERVICE_UNAVAILABLE');
+    }
+
+    const resultIds = aiRes.data.results.map((r) => r.item_id);
+    const supabase = getSupabaseAdmin();
+    let enrichedItems: Record<string, unknown>[] = [];
+    if (resultIds.length > 0) {
+      const { data: rows } = await supabase
+        .from('items')
+        .select(SAFE_ITEM_SELECT)
+        .in('id', resultIds)
+        .eq('institution_id', req.user!.institutionId)
+        .eq('is_removed', false);
+
+      const rowMap = new Map((rows ?? []).map((r) => [r.id, r]));
+      enrichedItems = aiRes.data.results
+        .map((r) => {
+          const item = rowMap.get(r.item_id);
+          if (!item) return null;
+          return {
+            item: redactItemLocationIfNeeded(item as unknown as Record<string, unknown>, req.user!.id, req.user!.role),
+            overall_score: r.overall_score,
+            visual_score: r.visual_score,
+            description_score: r.description_score,
+            explanation: r.explanation,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+    }
+
+    res.json({
+      visionAnalysis: aiRes.data.vision_analysis,
+      embeddingGenerated: aiRes.data.embedding_generated,
+      results: enrichedItems,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Feature 2: Conversational Lost / Found Reporting
+const conversationalSchema = z.object({
+  sessionId: z.string().uuid().optional(),
+  reportType: z.enum(['lost', 'found']),
+  messages: z.array(z.object({ role: z.enum(['user', 'assistant']), content: z.string().min(1) })).min(1),
+  currentFields: z.record(z.unknown()).optional().default({}),
+});
+
+itemsRouter.post('/conversational', requireAuth, async (req, res, next) => {
+  try {
+    const body = conversationalSchema.parse(req.body);
+    const supabase = getSupabaseAdmin();
+
+    const aiRes = await aiClient.conversationalExtract({
+      report_type: body.reportType,
+      messages: body.messages,
+      current_fields: body.currentFields,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      throw new AppError(aiRes.error || 'Conversational AI service unavailable.', 503, 'AI_SERVICE_UNAVAILABLE');
+    }
+
+    const nextMessages = [
+      ...body.messages,
+      { role: 'assistant', content: aiRes.data.assistant_reply },
+    ];
+
+    let sessionId = body.sessionId;
+    if (sessionId) {
+      await supabase
+        .from('conversational_reports')
+        .update({
+          extracted_fields: aiRes.data.extracted_fields,
+          messages: nextMessages,
+        })
+        .eq('id', sessionId)
+        .eq('user_id', req.user!.id);
+    } else {
+      const { data: createdSession } = await supabase
+        .from('conversational_reports')
+        .insert({
+          institution_id: req.user!.institutionId,
+          user_id: req.user!.id,
+          report_type: body.reportType,
+          extracted_fields: aiRes.data.extracted_fields,
+          messages: nextMessages,
+        })
+        .select('id')
+        .single();
+      sessionId = createdSession?.id;
+    }
+
+    res.json({
+      sessionId,
+      extractedFields: aiRes.data.extracted_fields,
+      assistantReply: aiRes.data.assistant_reply,
+      readyToSubmit: aiRes.data.ready_to_submit,
+      isSimulated: aiRes.data.is_simulated,
+    });
   } catch (err) {
     next(err);
   }

@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CalendarClock, CheckCircle2, Handshake, Shield } from 'lucide-react';
+import { CalendarClock, CheckCircle2, Handshake, QrCode, Shield } from 'lucide-react';
+import QRCode from 'qrcode';
 import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { EmptyState } from '@/components/findly/EmptyState';
@@ -16,7 +17,7 @@ import type { HandoverLocation, RecoveryRequest } from '@/types';
 export function RecoveryPage() {
   const [searchParams] = useSearchParams();
   const matchIdParam = searchParams.get('matchId');
-  const { profile } = useAuth();
+  const { user, profile } = useAuth();
   const queryClient = useQueryClient();
 
   const [handoverLocationId, setHandoverLocationId] = useState('');
@@ -26,6 +27,9 @@ export function RecoveryPage() {
     return d.toISOString().slice(0, 16);
   });
   const [shareContact, setShareContact] = useState(false);
+
+  const [qrMap, setQrMap] = useState<Record<string, { token: string; svgDataUrl: string; expiresAt: string }>>({});
+  const [qrInputMap, setQrInputMap] = useState<Record<string, string>>({});
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['recoveries'],
@@ -65,15 +69,37 @@ export function RecoveryPage() {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['recoveries'] }),
   });
 
+  const generateQrMutation = useMutation({
+    mutationFn: async (recoveryId: string) => {
+      const res = await api.post<{ recoveryId: string; qrToken: string; qrPayload: string; expiresAt: string }>(
+        `/recovery/${recoveryId}/qr/generate`
+      );
+      const svgDataUrl = await QRCode.toDataURL(res.qrPayload, { width: 180, margin: 1 });
+      return { recoveryId, token: res.qrToken, svgDataUrl, expiresAt: res.expiresAt };
+    },
+    onSuccess: (res) => {
+      setQrMap((prev) => ({
+        ...prev,
+        [res.recoveryId]: { token: res.token, svgDataUrl: res.svgDataUrl, expiresAt: res.expiresAt },
+      }));
+    },
+  });
+
+  const verifyQrMutation = useMutation({
+    mutationFn: ({ recoveryId, token }: { recoveryId: string; token: string }) =>
+      api.post(`/recovery/${recoveryId}/qr/verify`, { token }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['recoveries'] }),
+  });
+
   const spots = spotsData?.handoverLocations ?? [];
   const recoveries = data?.recoveries ?? [];
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">Recovery & Safe Handover Coordination</h1>
+        <h1 className="text-2xl font-bold tracking-tight">Recovery & One-Time QR Handover</h1>
         <p className="text-sm text-muted-foreground">
-          Coordinate approved campus handover spots. Contact details remain hidden unless both parties consent.
+          Coordinate approved campus handover spots and verify physical return with a cryptographic one-time QR code.
         </p>
       </div>
 
@@ -160,36 +186,89 @@ export function RecoveryPage() {
           description="Once an ownership verification session is approved, you can propose and confirm a safe campus handover here."
         />
       ) : (
-        <div className="space-y-4">
-          {recoveries.map((rec) => (
-            <div key={rec.id} className="space-y-3">
-              <RecoveryStatus recovery={rec} />
-              <div className="flex flex-wrap items-center justify-between gap-3 px-1">
-                <div className="text-xs text-muted-foreground flex items-center gap-2">
-                  <Shield className="h-3.5 w-3.5 text-primary" />
-                  <span>
-                    Claimant: {rec.claimant?.full_name || 'Claimant'}
-                    {rec.claimant?.email ? ` (${rec.claimant.email})` : ''} · Finder: {rec.finder?.full_name || 'Finder'}
-                    {rec.finder?.email ? ` (${rec.finder.email})` : ''}
-                  </span>
-                </div>
-                {rec.status !== 'completed' && rec.status !== 'cancelled' && (
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="outline" onClick={() => confirmMutation.mutate(rec.id)}>
-                      Confirm Schedule
-                    </Button>
-                    <Button size="sm" onClick={() => completeMutation.mutate(rec.id)}>
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      Mark Handover Completed
-                    </Button>
-                    <Button size="sm" variant="destructive" onClick={() => cancelMutation.mutate(rec.id)}>
-                      Cancel
-                    </Button>
+        <div className="space-y-6">
+          {recoveries.map((rec) => {
+            const isClaimant = user?.id === rec.claimant_id;
+            const isFinder = user?.id === rec.finder_id;
+            const qrInfo = qrMap[rec.id];
+
+            return (
+              <Card key={rec.id} className="border-border/80">
+                <CardContent className="p-5 space-y-4">
+                  <RecoveryStatus recovery={rec} />
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs text-muted-foreground flex items-center gap-2">
+                      <Shield className="h-3.5 w-3.5 text-primary" />
+                      <span>
+                        Claimant: {rec.claimant?.full_name || 'Claimant'}
+                        {rec.claimant?.email ? ` (${rec.claimant.email})` : ''} · Finder: {rec.finder?.full_name || 'Finder'}
+                        {rec.finder?.email ? ` (${rec.finder.email})` : ''}
+                      </span>
+                    </div>
+
+                    {rec.status !== 'completed' && rec.status !== 'cancelled' && (
+                      <div className="flex flex-wrap gap-2">
+                        <Button size="sm" variant="outline" onClick={() => confirmMutation.mutate(rec.id)}>
+                          Confirm Schedule
+                        </Button>
+                        {isClaimant && (
+                          <Button size="sm" variant="secondary" onClick={() => generateQrMutation.mutate(rec.id)}>
+                            <QrCode className="h-3.5 w-3.5" />
+                            Generate One-Time QR
+                          </Button>
+                        )}
+                        <Button size="sm" onClick={() => completeMutation.mutate(rec.id)}>
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Mark Completed
+                        </Button>
+                        <Button size="sm" variant="destructive" onClick={() => cancelMutation.mutate(rec.id)}>
+                          Cancel
+                        </Button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            </div>
-          ))}
+
+                  {/* Claimant QR Code Display */}
+                  {qrInfo && (
+                    <div className="rounded-lg border border-primary/40 bg-primary/5 p-4 flex flex-col sm:flex-row items-center gap-4">
+                      <img src={qrInfo.svgDataUrl} alt="One-Time Handover QR" className="h-36 w-36 rounded-lg bg-white p-2" />
+                      <div className="space-y-1.5 text-xs">
+                        <p className="font-semibold text-sm">One-Time Handover Verification Code</p>
+                        <p className="text-muted-foreground">
+                          Show this QR code or token to the finder / campus desk at handover. Single-use only.
+                        </p>
+                        <code className="block rounded bg-surface px-2.5 py-1.5 font-mono text-primary">
+                          {qrInfo.token}
+                        </code>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Finder / Staff QR Token Verification */}
+                  {rec.status !== 'completed' && rec.status !== 'cancelled' && (isFinder || profile?.role === 'admin' || profile?.role === 'moderator') && (
+                    <div className="rounded-lg border border-border bg-surface/50 p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                      <Input
+                        value={qrInputMap[rec.id] ?? ''}
+                        onChange={(e) => setQrInputMap((prev) => ({ ...prev, [rec.id]: e.target.value }))}
+                        placeholder="Enter or scan claimant one-time token (FINDLY-QR-...)"
+                        className="text-xs"
+                      />
+                      <Button
+                        size="sm"
+                        disabled={!(qrInputMap[rec.id] || '').trim() || verifyQrMutation.isPending}
+                        onClick={() => verifyQrMutation.mutate({ recoveryId: rec.id, token: qrInputMap[rec.id] })}
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        Verify & Complete Handover
+                      </Button>
+                    </div>
+                  )}
+                  {verifyQrMutation.error && <ErrorState message={verifyQrMutation.error.message} />}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
     </div>

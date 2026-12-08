@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from app.config.settings import get_settings
 from app.embeddings.text_embedder import cosine_similarity
 from app.models.schemas import MatchScoreBreakdown
 
@@ -24,12 +25,31 @@ class MatchThresholds:
     reject_below: float = 0.30
 
 
+def get_configured_weights() -> MatchWeights:
+    s = get_settings()
+    return MatchWeights(
+        visual=s.match_weight_visual,
+        description=s.match_weight_description,
+        location=s.match_weight_location,
+        time=s.match_weight_time,
+    )
+
+
+def get_configured_thresholds() -> MatchThresholds:
+    s = get_settings()
+    return MatchThresholds(
+        high_confidence=s.match_threshold_high,
+        medium_confidence=s.match_threshold_medium,
+        reject_below=s.match_threshold_reject,
+    )
+
+
 DEFAULT_WEIGHTS = MatchWeights()
 DEFAULT_THRESHOLDS = MatchThresholds()
 
 # Coarse category groups: distinct non-empty categories from different groups are incompatible
 CATEGORY_GROUPS: list[set[str]] = [
-    {"backpack", "bag", "luggage", "satchel", "tote"},
+    {"backpack", "bag", "luggage", "satchel", "tote", "duffel"},
     {"electronics", "phone", "laptop", "tablet", "headphones", "earbuds", "charger"},
     {"wallet / id", "wallet", "id card", "cardholder", "purse"},
     {"keys", "keychain"},
@@ -39,11 +59,31 @@ CATEGORY_GROUPS: list[set[str]] = [
     {"accessories", "watch", "glasses", "sunglasses", "jewelry"},
 ]
 
+COLOR_FAMILIES: list[set[str]] = [
+    {"blue", "navy", "dark blue", "cobalt", "indigo", "royal blue", "light blue"},
+    {"black", "charcoal", "obsidian", "dark gray", "dark grey"},
+    {"gray", "grey", "silver", "slate", "space gray"},
+    {"red", "crimson", "maroon", "burgundy", "scarlet"},
+    {"green", "olive", "forest", "emerald", "mint", "teal"},
+    {"white", "ivory", "cream", "off-white"},
+    {"brown", "tan", "khaki", "beige", "camel"},
+    {"yellow", "gold", "amber", "orange"},
+    {"purple", "violet", "lavender", "pink", "magenta"},
+]
+
 
 def _category_group_index(cat: str) -> Optional[int]:
     c = cat.strip().lower()
     for idx, grp in enumerate(CATEGORY_GROUPS):
         if c in grp:
+            return idx
+    return None
+
+
+def _color_family_index(color: str) -> Optional[int]:
+    c = color.strip().lower()
+    for idx, fam in enumerate(COLOR_FAMILIES):
+        if c in fam or any(tok in fam for tok in c.replace("/", " ").split()):
             return idx
     return None
 
@@ -69,6 +109,49 @@ def parse_timestamp(val: Any) -> Optional[datetime]:
         except ValueError:
             return None
     return None
+
+
+def compute_cross_angle_visual_similarity(
+    lost: dict[str, Any],
+    found: dict[str, Any],
+) -> tuple[Optional[float], list[str], list[str]]:
+    """
+    Computes pairwise cosine similarity across all uploaded images/angles of both items.
+    Uses max cross-angle similarity with a slight multi-angle consensus boost when >=2 pairs align.
+    """
+    l_vecs: list[list[float]] = list(lost.get("image_embeddings") or [])
+    if not l_vecs and lost.get("image_embedding"):
+        l_vecs = [lost["image_embedding"]]
+
+    f_vecs: list[list[float]] = list(found.get("image_embeddings") or [])
+    if not f_vecs and found.get("image_embedding"):
+        f_vecs = [found["image_embedding"]]
+
+    if not l_vecs or not f_vecs:
+        return None, [], []
+
+    sims: list[float] = []
+    for lv in l_vecs:
+        for fv in f_vecs:
+            sims.append(cosine_similarity(lv, fv))
+
+    sims.sort(reverse=True)
+    max_sim = sims[0]
+    if len(sims) > 1:
+        # Cross-angle consensus: 80% best angle pair + 20% second-best pair
+        visual_score = min(1.0, (0.80 * max_sim) + (0.20 * sims[1]))
+    else:
+        visual_score = max_sim
+
+    positive: list[str] = []
+    contradictory: list[str] = []
+    angle_note = f" across {len(l_vecs)}x{len(f_vecs)} image angle pairs" if len(sims) > 1 else ""
+    if visual_score >= 0.78:
+        positive.append(f"High OpenCLIP visual similarity ({visual_score:.0%}{angle_note}).")
+    elif visual_score < 0.45:
+        contradictory.append(f"Low OpenCLIP visual similarity ({visual_score:.0%}{angle_note}).")
+
+    return visual_score, positive, contradictory
 
 
 def compute_location_score(
@@ -106,7 +189,8 @@ def compute_location_score(
         if l_bld == f_bld or l_bld in f_bld or f_bld in l_bld:
             positive.append(f"Both reports reference building '{lost.get('building')}'.")
             return 0.92, positive, contradictory, missing
-        return 0.45, positive, contradictory, missing
+        contradictory.append(f"Different buildings reported ('{lost.get('building')}' vs '{found.get('building')}').")
+        return 0.40, positive, contradictory, missing
 
     if l_campus and f_campus and l_campus == f_campus:
         missing.append("Building/GPS coordinates unavailable; matched at campus level only.")
@@ -193,14 +277,24 @@ def compute_attribute_compatibility(
     f_color = (found.get("color") or "").strip().lower()
     color_score = 0.65
     if l_color and f_color:
+        l_fam = _color_family_index(l_color)
+        f_fam = _color_family_index(f_color)
         l_tokens = set(l_color.replace("/", " ").split())
         f_tokens = set(f_color.replace("/", " ").split())
-        if l_color == f_color or (l_tokens & f_tokens) or ("blue" in l_color and "blue" in f_color):
+        if l_color == f_color or (l_tokens & f_tokens) or (l_fam is not None and l_fam == f_fam):
             color_score = 0.95
             positive.append(f"Compatible color profile ({lost.get('color')} / {found.get('color')}).")
         else:
-            color_score = 0.15
+            color_score = 0.10
             contradictory.append(f"Color mismatch: {lost.get('color')} vs {found.get('color')}.")
+
+    l_model = (lost.get("model") or "").strip().lower()
+    f_model = (found.get("model") or "").strip().lower()
+    if l_model and f_model:
+        if l_model == f_model or l_model in f_model or f_model in l_model:
+            positive.append(f"Model match: {lost.get('model')}.")
+        else:
+            contradictory.append(f"Model mismatch: {lost.get('model')} vs {found.get('model')}.")
 
     attr_score = (cat_score * 0.45) + (brand_score * 0.30) + (color_score * 0.25)
     return attr_score, hard_reject, positive, contradictory
@@ -209,27 +303,24 @@ def compute_attribute_compatibility(
 def score_candidate_pair(
     lost: dict[str, Any],
     found: dict[str, Any],
-    weights: MatchWeights = DEFAULT_WEIGHTS,
-    thresholds: MatchThresholds = DEFAULT_THRESHOLDS,
+    weights: Optional[MatchWeights] = None,
+    thresholds: Optional[MatchThresholds] = None,
 ) -> MatchScoreBreakdown:
+    weights = weights or get_configured_weights()
+    thresholds = thresholds or get_configured_thresholds()
+
     positive: list[str] = []
     contradictory: list[str] = []
     missing_signals: list[str] = []
 
-    # 1. Visual similarity (OpenCLIP cosine similarity when BOTH embeddings exist)
-    visual_score: Optional[float] = None
-    l_img_emb = lost.get("image_embedding")
-    f_img_emb = found.get("image_embedding")
-    if l_img_emb and f_img_emb:
-        visual_score = cosine_similarity(l_img_emb, f_img_emb)
-        if visual_score >= 0.78:
-            positive.append(f"High OpenCLIP visual similarity ({visual_score:.0%}).")
-        elif visual_score < 0.45:
-            contradictory.append(f"Low OpenCLIP visual similarity ({visual_score:.0%}).")
-    else:
+    # 1. Cross-angle OpenCLIP visual similarity
+    visual_score, vis_pos, vis_contra = compute_cross_angle_visual_similarity(lost, found)
+    positive.extend(vis_pos)
+    contradictory.extend(vis_contra)
+    if visual_score is None:
         missing_signals.append("OpenCLIP image embedding unavailable for one or both items.")
 
-    # 2. Text/semantic similarity (Sentence Transformer cosine similarity + attribute alignment)
+    # 2. Text/semantic similarity + attribute contradiction check
     attr_score, hard_reject, attr_pos, attr_contra = compute_attribute_compatibility(lost, found)
     positive.extend(attr_pos)
     contradictory.extend(attr_contra)
@@ -242,6 +333,8 @@ def score_candidate_pair(
         description_score = (txt_sim * 0.65) + (attr_score * 0.35)
         if txt_sim >= 0.70:
             positive.append(f"Strong semantic description alignment ({txt_sim:.0%}).")
+        elif txt_sim < 0.35:
+            contradictory.append(f"Weak semantic text alignment ({txt_sim:.0%}).")
     else:
         missing_signals.append("Sentence-Transformer text embedding unavailable; falling back to structured attributes.")
         description_score = attr_score
@@ -258,7 +351,7 @@ def score_candidate_pair(
     contradictory.extend(time_contra)
     missing_signals.extend(time_missing)
 
-    # Re-normalize weights across available signals only (never treat missing signals as 0)
+    # Re-normalize weights across available signals only
     available: list[tuple[float, float]] = []
     if visual_score is not None:
         available.append((weights.visual, visual_score))
@@ -274,6 +367,10 @@ def score_candidate_pair(
         overall_score = sum((w / total_w) * s for w, s in available)
     else:
         overall_score = attr_score
+
+    # Penalize multi-contradiction candidates (color + building mismatch) even if categories match
+    if len(contradictory) >= 2 and not hard_reject:
+        overall_score *= 0.72
 
     if hard_reject:
         overall_score = min(overall_score, 0.25)

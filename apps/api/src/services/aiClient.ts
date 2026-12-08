@@ -122,4 +122,41 @@ export const aiClient = {
       is_simulated: boolean;
     }>('/api/v1/verification/evaluate-answers', payload, 25_000);
   },
+
+  searchByImage(payload: {
+    institution_id: string;
+    target_type: 'lost' | 'found';
+    image_base64: string;
+    query_hint?: string;
+    limit?: number;
+  }) {
+    return postToAiEngine<{
+      vision_analysis: Record<string, unknown>;
+      embedding_generated: boolean;
+      text_embedding_status: string;
+      results: Array<{
+        item_id: string;
+        title?: string;
+        category?: string;
+        building?: string;
+        overall_score: number;
+        visual_score?: number | null;
+        description_score?: number | null;
+        explanation: string;
+      }>;
+    }>('/api/v1/vision/search-by-image', payload, 35_000);
+  },
+
+  conversationalExtract(payload: {
+    report_type: 'lost' | 'found';
+    messages: Array<{ role: string; content: string }>;
+    current_fields: Record<string, unknown>;
+  }) {
+    return postToAiEngine<{
+      extracted_fields: Record<string, unknown>;
+      assistant_reply: string;
+      ready_to_submit: boolean;
+      is_simulated: boolean;
+    }>('/api/v1/conversational/extract', payload, 25_000);
+  },
 };
