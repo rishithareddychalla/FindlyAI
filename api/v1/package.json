@@ -1,0 +1,5 @@
+{
+  "name": "@findly/vercel-api-entry",
+  "private": true,
+  "type": "module"
+}

@@ -1,0 +1,19 @@
+# Exclude local virtualenvs, model caches, build outputs, and tests from Vercel bundles
+.venv/
+services/ai-engine/.venv/
+services/ai-engine/.cache/
+services/ai-engine/tests/
+**/.pytest_cache/
+**/__pycache__/
+*.pyc
+*.pyo
+node_modules/
+apps/*/node_modules/
+apps/api/dist/
+apps/web/dist/
+.env
+.env.*
+!.env.example
+supabase/seed.sql
+scripts/eval-matching.py
+.git/

@@ -25,3 +25,24 @@ Last updated: 2026-12-08
   - Live Google Gemini API (`GEMINI_API_KEY` absent in `.env`; unit-tested via mocked Gemini client).
   - Live Resend email delivery (`RESEND_API_KEY` absent).
   - Live Vercel deployment (not deployed from local workspace; Vercel CLI is logged out).
+
+---
+
+## Pre-Deployment Compatibility & Security Audit (Latest)
+
+See [`PRE_DEPLOYMENT_AUDIT.md`](PRE_DEPLOYMENT_AUDIT.md) for full details.
+
+### Key Fixes Applied
+- **Embedding Model-Space Isolation**: Added [`supabase/migrations/005_embedding_space_isolation.sql`](supabase/migrations/005_embedding_space_isolation.sql) (`UNIQUE (item_id, model_name)` on `text_embeddings`, strict `model_name` filtering in `match_image_embeddings`, `match_text_embeddings`, and `match_hybrid_candidates`), runtime dimension/finiteness validation in `text_embedder.py` & `clip_embedder.py`, and cross-model scoring guards in `scorer.py`.
+- **Vercel Bundle & Runtime**: Added [`.vercelignore`](.vercelignore) (excluding 1.15 GB `.venv`, caches, and tests), [`api/v1/package.json`](api/v1/package.json) (`{"type": "module"}`), and `26_000` ms `VERCEL` timeout alignment in `aiClient.ts`.
+- **Serverless Pooling & Secrets**: Added `prepare_threshold=None, connect_timeout=10` in `db.py` and `checkpointer.py` for Supabase Supavisor Transaction Pooler (`:6543`), fail-closed `AI_SERVICE_SECRET` when `VERCEL=1`, and `PRIVATE_CLUE_PREVIOUS_KEY` key-rotation support in `crypto.ts`.
+
+### Latest Verification Results
+- `npm.cmd run validate:migrations`: **PASSED** (migrations `001`–`005`, RLS, pgvector 512/384, env parity)
+- `npm.cmd --workspace=@findly/api run typecheck`: **PASSED**
+- `npm.cmd run build`: **PASSED** (`@findly/api` + `@findly/web`)
+- `npm.cmd run test:web`: **PASSED** (`5/5` tests)
+- `services/ai-engine/.venv/Scripts/python.exe -m pytest services/ai-engine/tests -v`: **PASSED** (`27/27` tests, including 5 new pre-deployment audit tests)
+- `npm.cmd run test:api`: **Partial** (`security_and_api.test.ts` `7/7` passed, `health.test.ts` `1/1` passed; `e2e_workflow.test.ts` failed at `aiPipeline.ok` after 45.2s)
+- `npm.cmd run test:cloud`: **Skipped** (`supabase_cloud.test.ts` skipped; live Supabase credentials not configured locally)
+- **Live Vercel & Supabase Deployment**: Not yet executed (`vercel whoami` is `Logged out`).

@@ -75,7 +75,7 @@ export const aiClient = {
       is_simulated: boolean;
       matches_created: number;
       vision_status: string;
-    }>('/api/v1/pipeline/process-report', payload, 45_000);
+    }>('/api/v1/pipeline/process-report', payload, process.env.VERCEL ? 26_000 : 45_000);
   },
 
   generateVerificationQuestions(payload: {

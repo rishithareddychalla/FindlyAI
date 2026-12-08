@@ -26,6 +26,42 @@ describe('Security, Crypto & API Contract Tests', () => {
     expect(decryptSensitiveText(encrypted)).toBe(clue);
   });
 
+  it('supports key rotation via PRIVATE_CLUE_PREVIOUS_KEY and rejects tampered ciphertexts', async () => {
+    const prevEnvKey = process.env.PRIVATE_CLUE_ENCRYPTION_KEY;
+    const prevPrevKey = process.env.PRIVATE_CLUE_PREVIOUS_KEY;
+    const { env } = await import('../config/env.js');
+    const origCurrent = env.PRIVATE_CLUE_ENCRYPTION_KEY;
+    const origPrevious = env.PRIVATE_CLUE_PREVIOUS_KEY;
+
+    try {
+      env.PRIVATE_CLUE_ENCRYPTION_KEY = 'old-rotation-key-material-111';
+      env.PRIVATE_CLUE_PREVIOUS_KEY = '';
+      const ciphertextFromOldKey = encryptSensitiveText('Blue sticker under laptop');
+
+      // Rotate primary key while keeping old key in PRIVATE_CLUE_PREVIOUS_KEY
+      env.PRIVATE_CLUE_ENCRYPTION_KEY = 'new-rotation-key-material-222';
+      env.PRIVATE_CLUE_PREVIOUS_KEY = 'old-rotation-key-material-111';
+
+      expect(decryptSensitiveText(ciphertextFromOldKey)).toBe('Blue sticker under laptop');
+
+      const ciphertextFromNewKey = encryptSensitiveText('Engraved initials RK');
+      expect(decryptSensitiveText(ciphertextFromNewKey)).toBe('Engraved initials RK');
+      expect(decryptSensitiveText(`v2:${ciphertextFromNewKey}`)).toBe('Engraved initials RK');
+
+      // Tampering with encrypted payload must throw, never fall back to raw ciphertext
+      const [iv, tag, data] = ciphertextFromNewKey.split(':');
+      const tampered = `${iv}:${tag}:${Buffer.from('tampered-payload').toString('base64')}`;
+      expect(() => decryptSensitiveText(tampered)).toThrow();
+    } finally {
+      env.PRIVATE_CLUE_ENCRYPTION_KEY = origCurrent;
+      env.PRIVATE_CLUE_PREVIOUS_KEY = origPrevious;
+      if (prevEnvKey === undefined) delete process.env.PRIVATE_CLUE_ENCRYPTION_KEY;
+      else process.env.PRIVATE_CLUE_ENCRYPTION_KEY = prevEnvKey;
+      if (prevPrevKey === undefined) delete process.env.PRIVATE_CLUE_PREVIOUS_KEY;
+      else process.env.PRIVATE_CLUE_PREVIOUS_KEY = prevPrevKey;
+    }
+  });
+
   it('rejects unauthenticated access to protected endpoints', async () => {
     const endpoints = [
       { method: 'get', path: '/api/v1/items' },

@@ -61,9 +61,12 @@ class OpenCLIPEmbedder:
                 features = self._model.encode_image(tensor)
                 features = features / features.norm(dim=-1, keepdim=True)
             vec = features.squeeze(0).cpu().numpy().astype(np.float32)
+            if vec.ndim != 1 or vec.shape[0] != 512 or not np.all(np.isfinite(vec)):
+                return None, "failed", f"OpenCLIP returned invalid embedding shape {vec.shape}"
             norm = float(np.linalg.norm(vec))
-            if norm > 0:
-                vec = vec / norm
+            if norm <= 0:
+                return None, "failed", "OpenCLIP returned zero-norm vector"
+            vec = vec / norm
             return vec.tolist(), "completed", None
         except Exception as exc:
             logger.error("OpenCLIP embedding generation failed: %s", exc)

@@ -119,6 +119,15 @@ def compute_cross_angle_visual_similarity(
     Computes pairwise cosine similarity across all uploaded images/angles of both items.
     Uses max cross-angle similarity with a slight multi-angle consensus boost when >=2 pairs align.
     """
+    l_model = lost.get("image_embedding_model")
+    f_model = found.get("image_embedding_model")
+    if l_model and f_model and l_model != f_model:
+        return (
+            None,
+            [],
+            [f"Incompatible image embedding models ({l_model} vs {f_model}); skipped cross-model visual similarity."],
+        )
+
     l_vecs: list[list[float]] = list(lost.get("image_embeddings") or [])
     if not l_vecs and lost.get("image_embedding"):
         l_vecs = [lost["image_embedding"]]
@@ -318,7 +327,10 @@ def score_candidate_pair(
     positive.extend(vis_pos)
     contradictory.extend(vis_contra)
     if visual_score is None:
-        missing_signals.append("OpenCLIP image embedding unavailable for one or both items.")
+        if any("Incompatible image embedding models" in c for c in vis_contra):
+            missing_signals.append("Image embedding model mismatch; falling back to metadata and text signals.")
+        else:
+            missing_signals.append("OpenCLIP image embedding unavailable for one or both items.")
 
     # 2. Text/semantic similarity + attribute contradiction check
     attr_score, hard_reject, attr_pos, attr_contra = compute_attribute_compatibility(lost, found)
@@ -328,7 +340,14 @@ def score_candidate_pair(
     description_score: Optional[float] = None
     l_txt_emb = lost.get("text_embedding")
     f_txt_emb = found.get("text_embedding")
-    if l_txt_emb and f_txt_emb:
+    l_txt_model = lost.get("text_embedding_model")
+    f_txt_model = found.get("text_embedding_model")
+    if l_txt_emb and f_txt_emb and l_txt_model and f_txt_model and l_txt_model != f_txt_model:
+        missing_signals.append(
+            f"Incompatible text embedding models ({l_txt_model} vs {f_txt_model}); skipped cross-space cosine similarity."
+        )
+        description_score = attr_score
+    elif l_txt_emb and f_txt_emb:
         txt_sim = cosine_similarity(l_txt_emb, f_txt_emb)
         description_score = (txt_sim * 0.65) + (attr_score * 0.35)
         if txt_sim >= 0.70:
@@ -336,7 +355,7 @@ def score_candidate_pair(
         elif txt_sim < 0.35:
             contradictory.append(f"Weak semantic text alignment ({txt_sim:.0%}).")
     else:
-        missing_signals.append("Sentence-Transformer text embedding unavailable; falling back to structured attributes.")
+        missing_signals.append("Text embedding unavailable; falling back to structured attributes.")
         description_score = attr_score
 
     # 3. Location compatibility

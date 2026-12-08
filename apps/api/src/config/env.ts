@@ -27,6 +27,7 @@ const envSchema = z.object({
     ),
   AI_SERVICE_SECRET: z.string().optional().default(''),
   PRIVATE_CLUE_ENCRYPTION_KEY: z.string().optional().default(''),
+  PRIVATE_CLUE_PREVIOUS_KEY: z.string().optional().default(''),
   RESEND_API_KEY: z.string().optional().default(''),
   RESEND_FROM_EMAIL: z.string().default('Findly AI <notifications@findly.example.com>'),
   DEMO_MODE: z

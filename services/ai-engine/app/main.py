@@ -1,5 +1,7 @@
 import base64
+import hmac
 import json
+import os
 from importlib.util import find_spec
 from typing import Any, Literal, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException, status
@@ -29,11 +31,16 @@ app = FastAPI(
 def verify_service_secret(x_ai_secret: str | None = Header(default=None)) -> None:
     settings = get_settings()
     if settings.is_secret_configured():
-        if not x_ai_secret or x_ai_secret != settings.ai_service_secret:
+        if not x_ai_secret or not hmac.compare_digest(x_ai_secret, settings.ai_service_secret):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing AI service secret.",
             )
+    elif os.environ.get("VERCEL"):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI_SERVICE_SECRET must be configured in deployed serverless environments.",
+        )
 
 
 class ProcessReportRequest(BaseModel):
@@ -185,7 +192,9 @@ async def search_by_image(payload: SearchByImageRequest) -> dict[str, Any]:
         ]
         if part
     )
-    txt_vec, txt_status, _ = embedder.embed_text(query_text)
+    txt_vec, txt_status, _, txt_meta = embedder.embed_text_with_meta(query_text)
+    settings = get_settings()
+    img_model = settings.openclip_model
 
     query_imgs = [vision.image_embedding] if (vision.embedding_generated and vision.image_embedding) else None
     candidates = retrieve_opposite_candidates_hybrid(
@@ -194,6 +203,8 @@ async def search_by_image(payload: SearchByImageRequest) -> dict[str, Any]:
         query_image_embeddings=query_imgs,
         query_text_embedding=txt_vec,
         limit=payload.limit,
+        query_image_model=img_model,
+        query_text_model=txt_meta["model_name"],
     )
 
     query_item = {
@@ -202,7 +213,9 @@ async def search_by_image(payload: SearchByImageRequest) -> dict[str, Any]:
         "brand": vision.brand,
         "color": vision.colors[0] if vision.colors else None,
         "image_embeddings": query_imgs or [],
+        "image_embedding_model": img_model if query_imgs else None,
         "text_embedding": txt_vec,
+        "text_embedding_model": txt_meta["model_name"] if txt_vec is not None else None,
     }
     scored = []
     for cand in candidates:
@@ -223,6 +236,8 @@ async def search_by_image(payload: SearchByImageRequest) -> dict[str, Any]:
         "vision_analysis": {k: v for k, v in vision.model_dump().items() if k != "image_embedding"},
         "embedding_generated": vision.embedding_generated,
         "text_embedding_status": txt_status,
+        "text_embedding_model": txt_meta["model_name"],
+        "text_embedding_provider": txt_meta["provider"],
         "results": scored[: payload.limit],
     }
 

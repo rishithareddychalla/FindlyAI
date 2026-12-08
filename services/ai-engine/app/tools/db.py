@@ -19,7 +19,12 @@ def get_db_conn() -> Iterator[Optional[psycopg.Connection]]:
     if not settings.is_database_configured():
         yield None
         return
-    conn = psycopg.connect(settings.database_url, row_factory=dict_row)
+    conn = psycopg.connect(
+        settings.database_url,
+        row_factory=dict_row,
+        prepare_threshold=None,
+        connect_timeout=10,
+    )
     try:
         yield conn
         conn.commit()
@@ -155,8 +160,12 @@ def persist_multi_image_vision_and_embeddings(
     consolidated_vision: dict[str, Any],
     text_embedding: Optional[list[float]],
     text_model: str,
+    text_provider: str = "sentence_transformers",
+    text_model_version: str = "v1",
+    text_dimension: int = 384,
 ) -> None:
-    """Stores item attributes and per-image OpenCLIP embeddings (multi-angle) + text embedding."""
+    """Stores item attributes and per-image OpenCLIP embeddings (multi-angle) + model-tagged text embedding."""
+    settings = get_settings()
     with get_db_conn() as conn:
         if conn is None:
             return
@@ -196,23 +205,42 @@ def persist_multi_image_vision_and_embeddings(
 
             img_emb = v.get("image_embedding")
             if img_emb and img_id and v.get("embedding_generated"):
+                raw_img_model = str(v.get("embedding_model") or f"{settings.openclip_model}:{settings.openclip_pretrained}")
+                if ":" in raw_img_model:
+                    img_model_name, img_model_version = raw_img_model.split(":", 1)
+                else:
+                    img_model_name, img_model_version = raw_img_model, settings.openclip_pretrained
                 conn.execute(
                     """
-                    INSERT INTO image_embeddings (item_id, image_id, institution_id, embedding, model_name, is_normalized)
-                    VALUES (%s, %s, %s, %s::vector, %s, TRUE)
-                    ON CONFLICT (image_id, model_name) DO UPDATE SET embedding = EXCLUDED.embedding
+                    INSERT INTO image_embeddings (
+                        item_id, image_id, institution_id, embedding, model_name, model_version,
+                        provider, dimension, is_normalized
+                    )
+                    VALUES (%s, %s, %s, %s::vector, %s, %s, 'openclip', %s, TRUE)
+                    ON CONFLICT (image_id, model_name) DO UPDATE SET
+                        embedding = EXCLUDED.embedding,
+                        model_version = EXCLUDED.model_version,
+                        provider = EXCLUDED.provider,
+                        dimension = EXCLUDED.dimension
                     """,
-                    (item_id, img_id, institution_id, format_pgvector(img_emb), "ViT-B-32"),
+                    (item_id, img_id, institution_id, format_pgvector(img_emb), img_model_name, img_model_version, len(img_emb)),
                 )
 
         if text_embedding:
             conn.execute(
                 """
-                INSERT INTO text_embeddings (item_id, institution_id, embedding, model_name, is_normalized)
-                VALUES (%s, %s, %s::vector, %s, TRUE)
-                ON CONFLICT (item_id) DO UPDATE SET embedding = EXCLUDED.embedding, updated_at = NOW()
+                INSERT INTO text_embeddings (
+                    item_id, institution_id, embedding, model_name, provider, model_version, dimension, is_normalized
+                )
+                VALUES (%s, %s, %s::vector, %s, %s, %s, %s, TRUE)
+                ON CONFLICT (item_id, model_name) DO UPDATE SET
+                    embedding = EXCLUDED.embedding,
+                    provider = EXCLUDED.provider,
+                    model_version = EXCLUDED.model_version,
+                    dimension = EXCLUDED.dimension,
+                    updated_at = NOW()
                 """,
-                (item_id, institution_id, format_pgvector(text_embedding), text_model),
+                (item_id, institution_id, format_pgvector(text_embedding), text_model, text_provider, text_model_version, text_dimension),
             )
 
         conn.execute(
@@ -227,10 +255,12 @@ def retrieve_opposite_candidates_hybrid(
     query_image_embeddings: Optional[list[list[float]]] = None,
     query_text_embedding: Optional[list[float]] = None,
     limit: int = 30,
+    query_image_model: str = "ViT-B-32",
+    query_text_model: str = "all-MiniLM-L6-v2",
 ) -> list[dict[str, Any]]:
     """
-    Hybrid pgvector retrieval: uses HNSW cosine similarity on image_embeddings and text_embeddings
-    when vectors exist, merges with recent candidates, and returns ALL per-image embeddings for cross-angle matching.
+    Hybrid pgvector retrieval: enforces strict model-space filtering (image & text model_name)
+    so incompatible embedding spaces are never mixed, and returns per-image embeddings for cross-angle matching.
     """
     with get_db_conn() as conn:
         if conn is None:
@@ -248,6 +278,8 @@ def retrieve_opposite_candidates_hybrid(
                 %s::item_type,
                 %s::vector,
                 %s::vector,
+                %s,
+                %s,
                 %s
               )
             ),
@@ -272,8 +304,8 @@ def retrieve_opposite_candidates_hybrid(
             SELECT i.id, i.institution_id, i.campus_id, i.reporter_id, i.type, i.title, i.category,
                    i.description, i.color, i.brand, i.model, i.building, i.latitude, i.longitude,
                    i.event_timestamp,
-                   ARRAY(SELECT ie.embedding::text FROM image_embeddings ie WHERE ie.item_id = i.id) AS img_vecs,
-                   (SELECT te.embedding::text FROM text_embeddings te WHERE te.item_id = i.id LIMIT 1) AS txt_vec
+                   ARRAY(SELECT ie.embedding::text FROM image_embeddings ie WHERE ie.item_id = i.id AND ie.model_name = %s) AS img_vecs,
+                   (SELECT te.embedding::text FROM text_embeddings te WHERE te.item_id = i.id AND te.model_name = %s LIMIT 1) AS txt_vec
             FROM combined c
             JOIN items i ON i.id = c.item_id
             ORDER BY c.score DESC, i.created_at DESC
@@ -284,10 +316,14 @@ def retrieve_opposite_candidates_hybrid(
                 primary_img_vec,
                 txt_vec,
                 limit,
+                query_image_model,
+                query_text_model,
                 institution_id,
                 target_type,
                 limit,
                 limit,
+                query_image_model,
+                query_text_model,
             ),
         ).fetchall()
 
@@ -298,7 +334,9 @@ def retrieve_opposite_candidates_hybrid(
             parsed_imgs = [v for v in (_parse_pgvector(rv) for rv in raw_vecs) if v is not None]
             d["image_embeddings"] = parsed_imgs
             d["image_embedding"] = parsed_imgs[0] if parsed_imgs else None
+            d["image_embedding_model"] = query_image_model if parsed_imgs else None
             d["text_embedding"] = _parse_pgvector(d.pop("txt_vec", None))
+            d["text_embedding_model"] = query_text_model if d["text_embedding"] is not None else None
             results.append(d)
         return results
 

@@ -59,7 +59,9 @@ class PipelineState(TypedDict, total=False):
     # Specialist agent outputs
     vision_output: dict[str, Any]
     image_embeddings: list[list[float]]
+    image_embedding_model: Optional[str]
     text_embedding: Optional[list[float]]
+    text_embedding_model: Optional[str]
     ranked_matches: list[dict[str, Any]]
     persisted_matches: list[dict[str, Any]]
     notifications_sent: int
@@ -163,7 +165,8 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
             " ".join(primary_vision.get("visible_features") or []),
         ]
         combined_text = " ".join(p.strip() for p in text_parts if p and p.strip())
-        text_vec, text_status, _ = embedder.embed_text(combined_text)
+        text_vec, text_status, _, text_meta = embedder.embed_text_with_meta(combined_text)
+        active_img_model = settings.openclip_model if collected_embeddings else None
 
         persist_multi_image_vision_and_embeddings(
             item_id=state["item_id"],
@@ -171,7 +174,10 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
             per_image_results=per_image_results,
             consolidated_vision=primary_vision,
             text_embedding=text_vec,
-            text_model=settings.sentence_transformer_model,
+            text_model=text_meta["model_name"],
+            text_provider=text_meta["provider"],
+            text_model_version=text_meta["model_version"],
+            text_dimension=text_meta["dimension"],
         )
 
         is_sim = state.get("is_simulated", False) or (primary_vision.get("analysis_status") == "demo_fallback")
@@ -189,6 +195,8 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
                 "vision_status": primary_vision.get("analysis_status"),
                 "provider": primary_vision.get("provider"),
                 "text_embedding_status": text_status,
+                "text_embedding_model": text_meta["model_name"],
+                "text_embedding_provider": text_meta["provider"],
                 "detected_object": primary_vision.get("object_name"),
             },
         )
@@ -200,11 +208,14 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
             "images_processed": len(images),
             "image_embeddings_generated": len(collected_embeddings),
             "vision_status": primary_vision.get("analysis_status"),
+            "text_embedding_model": text_meta["model_name"],
         })
         return {
             "vision_output": {k: v for k, v in primary_vision.items() if k != "image_embedding"},
             "image_embeddings": collected_embeddings,
+            "image_embedding_model": active_img_model,
             "text_embedding": text_vec,
+            "text_embedding_model": text_meta["model_name"] if text_vec is not None else None,
             "is_simulated": is_sim,
             "agent_trace": trace,
         }
@@ -224,13 +235,19 @@ async def vision_agent_node(state: PipelineState) -> dict[str, Any]:
 
 async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
     t0 = time.perf_counter()
+    settings = get_settings()
+    embedder = get_text_embedder()
     target_type = "found" if state["type"] == "lost" else "lost"
+    query_img_model = state.get("image_embedding_model") or settings.openclip_model
+    query_txt_model = state.get("text_embedding_model") or embedder.active_identity()["model_name"]
     candidates = retrieve_opposite_candidates_hybrid(
         institution_id=state["institution_id"],
         target_type=target_type,
         query_image_embeddings=state.get("image_embeddings"),
         query_text_embedding=state.get("text_embedding"),
         limit=40,
+        query_image_model=query_img_model,
+        query_text_model=query_txt_model,
     )
 
     source_item = {
@@ -248,7 +265,9 @@ async def matching_agent_node(state: PipelineState) -> dict[str, Any]:
         "longitude": state.get("longitude"),
         "event_timestamp": state.get("event_timestamp"),
         "image_embeddings": state.get("image_embeddings") or [],
+        "image_embedding_model": state.get("image_embedding_model"),
         "text_embedding": state.get("text_embedding"),
+        "text_embedding_model": state.get("text_embedding_model"),
     }
 
     ranked: list[dict[str, Any]] = []

@@ -37,6 +37,13 @@ class FindlyDurableCheckpointer(BaseCheckpointSaver[str]):
     def _use_postgres(self) -> bool:
         return get_settings().is_database_configured()
 
+    def _pg_connect(self) -> psycopg.Connection:
+        return psycopg.connect(
+            get_settings().database_url,
+            prepare_threshold=None,
+            connect_timeout=10,
+        )
+
     def _get_sqlite(self) -> sqlite3.Connection:
         path = Path(self._sqlite_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,7 +89,7 @@ class FindlyDurableCheckpointer(BaseCheckpointSaver[str]):
         checkpoint_id = get_checkpoint_id(config)
 
         if self._use_postgres():
-            with psycopg.connect(get_settings().database_url) as conn:
+            with self._pg_connect() as conn:
                 with conn.cursor() as cur:
                     if checkpoint_id:
                         cur.execute(
@@ -202,7 +209,7 @@ class FindlyDurableCheckpointer(BaseCheckpointSaver[str]):
         max_rows = limit or 20
 
         if self._use_postgres():
-            with psycopg.connect(get_settings().database_url) as conn:
+            with self._pg_connect() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -271,7 +278,7 @@ class FindlyDurableCheckpointer(BaseCheckpointSaver[str]):
         meta_type, meta_blob = self.serde.dumps_typed(metadata)
 
         if self._use_postgres():
-            with psycopg.connect(get_settings().database_url) as conn:
+            with self._pg_connect() as conn:
                 conn.execute(
                     """
                     INSERT INTO langgraph_checkpoints (
@@ -319,7 +326,7 @@ class FindlyDurableCheckpointer(BaseCheckpointSaver[str]):
         cid = str(config["configurable"]["checkpoint_id"])
 
         if self._use_postgres():
-            with psycopg.connect(get_settings().database_url) as conn:
+            with self._pg_connect() as conn:
                 for idx, (channel, value) in enumerate(writes):
                     v_type, v_blob = self.serde.dumps_typed(value)
                     conn.execute(
