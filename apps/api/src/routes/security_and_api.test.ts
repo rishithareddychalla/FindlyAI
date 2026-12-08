@@ -1,0 +1,53 @@
+import request from 'supertest';
+import { describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { decryptSensitiveText, encryptSensitiveText } from '../utils/crypto.js';
+
+describe('Security, Crypto & API Contract Tests', () => {
+  const app = createApp();
+
+  it('encrypts and decrypts private ownership clues safely', () => {
+    const clue = 'Small red rocket sticker inside the front pocket';
+    const encrypted = encryptSensitiveText(clue);
+    expect(encrypted).not.toContain('rocket');
+    expect(encrypted.split(':')).toHaveLength(3);
+    expect(decryptSensitiveText(encrypted)).toBe(clue);
+  });
+
+  it('rejects unauthenticated access to protected endpoints', async () => {
+    const endpoints = [
+      { method: 'get', path: '/api/v1/items' },
+      { method: 'post', path: '/api/v1/items/lost' },
+      { method: 'get', path: '/api/v1/matches' },
+      { method: 'get', path: '/api/v1/notifications' },
+      { method: 'get', path: '/api/v1/dashboard/admin' },
+      { method: 'get', path: '/api/v1/admin/audit-logs' },
+    ] as const;
+
+    for (const ep of endpoints) {
+      const res = await request(app)[ep.method](ep.path);
+      expect(res.status).toBe(401);
+      expect(res.body.error.code).toBe('UNAUTHORIZED');
+    }
+  });
+
+  it('serves OpenAPI specification JSON', async () => {
+    const res = await request(app).get('/api/v1/openapi.json');
+    expect(res.status).toBe(200);
+    expect(res.body.openapi).toBe('3.0.3');
+    expect(res.body.paths['/items/lost']).toBeDefined();
+  });
+
+  it('returns public stats safely even when Supabase is unconfigured', async () => {
+    const res = await request(app).get('/api/v1/dashboard/public-stats');
+    expect(res.status).toBe(200);
+    expect(res.body.stats).toBeDefined();
+    expect(typeof res.body.stats.totalLostReports).toBe('number');
+  });
+
+  it('returns structured 404 for unknown endpoints', async () => {
+    const res = await request(app).get('/api/v1/does-not-exist');
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('NOT_FOUND');
+  });
+});

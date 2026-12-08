@@ -1,0 +1,26 @@
+{
+  "name": "findly-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Findly AI — The autonomous lost-and-found intelligence network",
+  "workspaces": [
+    "apps/web",
+    "apps/api"
+  ],
+  "scripts": {
+    "dev:web": "npm --workspace=@findly/web run dev",
+    "dev:api": "npm --workspace=@findly/api run dev",
+    "build:web": "npm --workspace=@findly/web run build",
+    "build:api": "npm --workspace=@findly/api run build",
+    "build": "npm run build:api && npm run build:web",
+    "test:web": "npm --workspace=@findly/web run test",
+    "test:api": "npm --workspace=@findly/api run test",
+    "test": "npm run test:api && npm run test:web",
+    "lint:web": "npm --workspace=@findly/web run lint",
+    "demo:reset": "node scripts/demo-reset.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}
