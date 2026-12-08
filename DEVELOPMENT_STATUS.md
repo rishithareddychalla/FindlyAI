@@ -24,4 +24,4 @@ Last updated: 2026-12-08
   - Live Supabase PostgreSQL / Auth / Storage / Realtime (`SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `DATABASE_URL` absent in `.env`).
   - Live Google Gemini API (`GEMINI_API_KEY` absent in `.env`; unit-tested via mocked Gemini client).
   - Live Resend email delivery (`RESEND_API_KEY` absent).
-  - Live Vercel / Render deployment (not deployed from local workspace).
+  - Live Vercel deployment (not deployed from local workspace; Vercel CLI is logged out).

@@ -100,3 +100,37 @@ async def test_gemini_api_error_fails_cleanly_without_fabricating_when_demo_fals
         assert res.error_message is not None and "Gemini Vision failed" in res.error_message
     finally:
         get_settings.cache_clear()
+
+
+def test_text_embedder_gemini_384d_fallback_when_sentence_transformers_unavailable(monkeypatch):
+    from app.embeddings.text_embedder import TextEmbedder
+
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-test-key-for-unit-mock")
+    get_settings.cache_clear()
+
+    class FakeEmb:
+        values = [0.5] * 384
+
+    class FakeResp:
+        embeddings = [FakeEmb()]
+
+    class FakeModels:
+        def embed_content(self, **_kwargs):
+            return FakeResp()
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            self.models = FakeModels()
+
+    import google.genai as genai
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+    embedder = TextEmbedder()
+    monkeypatch.setattr(embedder, "_ensure_loaded", lambda: False)
+    try:
+        vec, status, err = embedder.embed_text("Navy blue Herschel backpack")
+        assert status == "completed"
+        assert err is None
+        assert vec is not None and len(vec) == 384
+    finally:
+        get_settings.cache_clear()

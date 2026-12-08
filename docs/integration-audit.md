@@ -1,7 +1,7 @@
 # Findly AI — Phase 3 Cloud Integration Audit
 
 Audited: 2026-12-08  
-Files Audited: `.env.example`, `apps/api/src/config/{env,supabase}.ts`, `services/ai-engine/app/tools/db.py`, `services/ai-engine/app/graph/{checkpointer,workflow}.py`, `services/ai-engine/app/main.py`, `services/ai-engine/app/vision/analyzer.py`, `supabase/migrations/001..004`, `.github/workflows/*.yml`, `render.yaml`.
+Files Audited: `.env.example`, `apps/api/src/config/{env,supabase}.ts`, `services/ai-engine/app/tools/db.py`, `services/ai-engine/app/graph/{checkpointer,workflow}.py`, `services/ai-engine/app/main.py`, `services/ai-engine/app/vision/analyzer.py`, `supabase/migrations/001..004`, `.github/workflows/*.yml`, `vercel.json`.
 
 ## Integration Status Matrix
 
@@ -15,5 +15,5 @@ Files Audited: `.env.example`, `apps/api/src/config/{env,supabase}.ts`, `service
 | **OpenCLIP (512-d) & Sentence Transformers (384-d)** | **Operational** | **Verified real local model inference** (`OpenCLIP: 512`, `SentenceTransformer: 384`) | Weights cached and tested locally; degrades cleanly if unavailable in constrained RAM containers. |
 | **Google Gemini Vision & Chat** | Ready; **Blocked by missing `GEMINI_API_KEY`** | Schema validation, markdown-fence stripping, 429 retry, and API failure tested with mocked client | Enforces `GeminiVisionPayload` & `GeminiConversationPayload` Pydantic schemas. Explicitly distinguishes `completed`, `failed`, `provider_unavailable`, and `demo_fallback`. |
 | **Resend Email Notifications** | Ready; **Blocked by missing `RESEND_API_KEY`** | In-app notifications tested E2E; Resend skipped cleanly when key is unset | Checks `user_preferences.email_notifications` and deduplicates via `dedupe_key`. |
-| **Env Variable Parity** | **Verified** | Validated by `scripts/validate-migrations.mjs` | `.env.example`, `apps/api/src/config/env.ts`, `services/ai-engine/app/config/settings.py`, `apps/web`, and `render.yaml` are aligned. |
+| **Env Variable Parity** | **Verified** | Validated by `scripts/validate-migrations.mjs` | `.env.example`, `apps/api/src/config/env.ts`, `services/ai-engine/app/config/settings.py`, `apps/web`, and `vercel.json` are aligned. |
 | **GitHub Actions CI/CD** | Ready (workflows configured; not yet pushed to a GitHub remote) | Local equivalents executed; `database-check.yml` includes `001..004` + `seed.sql` | `deploy.yml` enforces destructive SQL guard, staging deploy first, and manual `production` environment approval gate. |

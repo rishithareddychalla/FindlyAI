@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build",
+  "outputDirectory": "apps/web/dist",
+  "functions": {
+    "api/v1/index.ts": {
+      "maxDuration": 30
+    },
+    "api/ai/index.py": {
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    { "source": "/api/v1/(.*)", "destination": "/api/v1/index.ts" },
+    { "source": "/api/v1", "destination": "/api/v1/index.ts" },
+    { "source": "/ai/(.*)", "destination": "/api/ai/index.py" },
+    { "source": "/ai", "destination": "/api/ai/index.py" },
+    { "source": "/((?!api/|ai/).*)", "destination": "/index.html" }
+  ]
+}

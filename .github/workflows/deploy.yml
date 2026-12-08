@@ -1,4 +1,4 @@
-name: Findly AI Deploy (Staging -> Production Approval)
+name: Findly AI Deploy to Vercel (Staging -> Production)
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
           node scripts/validate-migrations.mjs
 
   deploy-staging:
-    name: Deploy to Staging
+    name: Deploy Full Stack to Vercel Preview (Staging)
     needs: guard-destructive-migrations
     if: github.ref_name == 'staging' || github.ref_name == 'main' || github.event.inputs.target_environment == 'staging' || github.event.inputs.target_environment == 'production'
     runs-on: ubuntu-latest
@@ -47,7 +47,7 @@ jobs:
           npx supabase link --project-ref "${{ secrets.SUPABASE_STAGING_PROJECT_ID }}"
           npx supabase db push
 
-      - name: Deploy Staging Frontend (Vercel Preview)
+      - name: Deploy Unified Monorepo to Vercel Preview
         if: ${{ secrets.VERCEL_TOKEN != '' }}
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -58,18 +58,15 @@ jobs:
           npx vercel build --token="$VERCEL_TOKEN"
           npx vercel deploy --prebuilt --token="$VERCEL_TOKEN"
 
-      - name: Trigger Render Staging Deploys
-        run: |
-          if [ -n "${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_STAGING_API_DEPLOY_HOOK }}"; fi
-          if [ -n "${{ secrets.RENDER_STAGING_AI_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_STAGING_AI_DEPLOY_HOOK }}"; fi
-
       - name: Staging Smoke Checks
         run: |
-          if [ -n "${{ vars.STAGING_API_URL }}" ]; then curl -fsS "${{ vars.STAGING_API_URL }}/api/v1/health" | grep '"status":"ok"'; fi
-          if [ -n "${{ vars.STAGING_AI_URL }}" ]; then curl -fsS "${{ vars.STAGING_AI_URL }}/health" | grep '"status":"ok"'; fi
+          if [ -n "${{ vars.STAGING_URL }}" ]; then
+            curl -fsS "${{ vars.STAGING_URL }}/api/v1/health" | grep '"status":"ok"'
+            curl -fsS "${{ vars.STAGING_URL }}/ai/health" | grep '"status":"ok"'
+          fi
 
   deploy-production:
-    name: Deploy to Production (Requires Approval)
+    name: Deploy Full Stack to Vercel Production (Requires Approval)
     needs: deploy-staging
     if: github.ref_name == 'main' || github.event.inputs.target_environment == 'production'
     runs-on: ubuntu-latest
@@ -89,7 +86,7 @@ jobs:
           npx supabase link --project-ref "${{ secrets.SUPABASE_PROJECT_ID }}"
           npx supabase db push
 
-      - name: Deploy Production Frontend (Vercel)
+      - name: Deploy Unified Monorepo to Vercel Production
         if: ${{ secrets.VERCEL_TOKEN != '' }}
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
@@ -100,13 +97,10 @@ jobs:
           npx vercel build --prod --token="$VERCEL_TOKEN"
           npx vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
 
-      - name: Trigger Render Production Deploys
-        run: |
-          if [ -n "${{ secrets.RENDER_API_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_API_DEPLOY_HOOK }}"; fi
-          if [ -n "${{ secrets.RENDER_AI_DEPLOY_HOOK }}" ]; then curl -fsS -X POST "${{ secrets.RENDER_AI_DEPLOY_HOOK }}"; fi
-
       - name: Production Smoke Checks
         run: |
-          if [ -n "${{ vars.API_BASE_URL }}" ]; then curl -fsS "${{ vars.API_BASE_URL }}/api/v1/health" | grep '"status":"ok"'; fi
-          if [ -n "${{ vars.AI_ENGINE_URL }}" ]; then curl -fsS "${{ vars.AI_ENGINE_URL }}/health" | grep '"status":"ok"'; fi
-          if [ -n "${{ vars.FRONTEND_URL }}" ]; then curl -fsS -I "${{ vars.FRONTEND_URL }}" | head -n 1; fi
+          if [ -n "${{ vars.PRODUCTION_URL }}" ]; then
+            curl -fsS "${{ vars.PRODUCTION_URL }}/api/v1/health" | grep '"status":"ok"'
+            curl -fsS "${{ vars.PRODUCTION_URL }}/ai/health" | grep '"status":"ok"'
+            curl -fsS -I "${{ vars.PRODUCTION_URL }}" | head -n 1
+          fi

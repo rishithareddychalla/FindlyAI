@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -33,7 +34,11 @@ class Settings(BaseSettings):
     match_threshold_high: float = 0.72
     match_threshold_medium: float = 0.50
     match_threshold_reject: float = 0.30
-    checkpoint_sqlite_path: str = str(Path(__file__).resolve().parents[2] / ".cache" / "checkpoints.db")
+    checkpoint_sqlite_path: str = (
+        "/tmp/findly_checkpoints.db"
+        if os.environ.get("VERCEL")
+        else str(Path(__file__).resolve().parents[2] / ".cache" / "checkpoints.db")
+    )
 
     def is_gemini_configured(self) -> bool:
         return bool(self.gemini_api_key and "your-" not in self.gemini_api_key)

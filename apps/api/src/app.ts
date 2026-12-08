@@ -19,11 +19,18 @@ import { healthRouter } from './routes/health.js';
 
 export function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
+
+  const allowedOrigins = env.FRONTEND_URL.split(',').map((o) => o.trim()).filter(Boolean);
+  if (process.env.VERCEL_URL) allowedOrigins.push(`https://${process.env.VERCEL_URL}`);
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    allowedOrigins.push(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`);
+  }
 
   app.use(helmet());
   app.use(
     cors({
-      origin: env.FRONTEND_URL.split(',').map((o) => o.trim()),
+      origin: allowedOrigins,
       credentials: true,
     })
   );

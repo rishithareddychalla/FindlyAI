@@ -10,7 +10,12 @@ logger = logging.getLogger(__name__)
 
 
 class TextEmbedder:
-    """Generates L2-normalized 384-dim semantic embeddings via Sentence Transformers."""
+    """
+    Generates L2-normalized 384-dim semantic embeddings.
+    Uses local Sentence Transformers (`all-MiniLM-L6-v2`) when installed;
+    in lightweight serverless environments (such as Vercel), falls back to
+    Gemini Embeddings (`gemini-embedding-001`, 384 dims) when GEMINI_API_KEY is set.
+    """
 
     def __init__(self) -> None:
         self._model = None
@@ -31,18 +36,44 @@ class TextEmbedder:
             return True
         except Exception as exc:
             self._load_error = str(exc)
-            logger.warning("SentenceTransformer could not be loaded: %s", exc)
+            logger.warning("SentenceTransformer unavailable (%s); checking Gemini embedding fallback.", exc)
             return False
 
     @property
     def load_error(self) -> Optional[str]:
         return self._load_error
 
+    def _embed_via_gemini(self, text: str) -> tuple[Optional[list[float]], str, Optional[str]]:
+        settings = get_settings()
+        if not settings.is_gemini_configured():
+            return None, "unavailable", self._load_error or "SentenceTransformer and GEMINI_API_KEY unavailable"
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=settings.gemini_api_key)
+            resp = client.models.embed_content(
+                model="gemini-embedding-001",
+                contents=text,
+                config=types.EmbedContentConfig(output_dimensionality=384),
+            )
+            values = resp.embeddings[0].values if resp.embeddings else None
+            if not values:
+                return None, "failed", "Gemini returned empty embedding"
+            arr = np.asarray(values, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0:
+                arr = arr / norm
+            return arr.tolist(), "completed", None
+        except Exception as exc:
+            logger.error("Gemini embedding fallback failed: %s", exc)
+            return None, "failed", str(exc)
+
     def embed_text(self, text: str) -> tuple[Optional[list[float]], str, Optional[str]]:
         if not text.strip():
             return None, "empty_input", "Input text is empty"
         if not self._ensure_loaded():
-            return None, "unavailable", self._load_error or "SentenceTransformer unavailable"
+            return self._embed_via_gemini(text)
 
         try:
             vec = self._model.encode(text, normalize_embeddings=True)

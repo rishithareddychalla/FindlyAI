@@ -15,7 +15,16 @@ const envSchema = z.object({
   SUPABASE_ANON_KEY: z.string().optional().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional().default(''),
   DATABASE_URL: z.string().optional().default(''),
-  AI_SERVICE_URL: z.string().default('http://localhost:8000'),
+  AI_SERVICE_URL: z
+    .string()
+    .optional()
+    .default(
+      process.env.VERCEL_PROJECT_PRODUCTION_URL
+        ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}/ai`
+        : process.env.VERCEL_URL
+          ? `https://${process.env.VERCEL_URL}/ai`
+          : 'http://localhost:8000'
+    ),
   AI_SERVICE_SECRET: z.string().optional().default(''),
   PRIVATE_CLUE_ENCRYPTION_KEY: z.string().optional().default(''),
   RESEND_API_KEY: z.string().optional().default(''),
